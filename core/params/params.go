@@ -179,9 +179,15 @@ type Info struct {
 // engine's socket the relay couples EGRESS crossings to; empty, the door
 // carries no egress. Carries are the host sockets the relay carries into the
 // box, one listener each.
+//
+// Keep flips it to keeping every box's relay answering: it asks each box's
+// door every Every seconds and starts a relay that does not answer again, until
+// interrupted. The relay itself keeps the box's proxy engine running.
 type Services struct {
 	Serve   bool
 	Relay   bool
+	Keep    bool
+	Every   int // seconds between passes; 0 takes the default
 	Door    string
 	Dir     string
 	Egress  string

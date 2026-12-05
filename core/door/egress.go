@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"time"
+
+	"github.com/jjmerino/dabs/egressforwarder/engine"
 )
 
 // The egress crossing: a proxy box's way out rides the same door as everything
@@ -47,10 +50,45 @@ func DialEgress(doorPath string) (net.Conn, error) {
 	return bufferConn(conn, br), nil
 }
 
+// startEgressKeeper starts a keeper for the proxy engine behind r.Egress when
+// the relay was asked to keep it (KeepEgress) and the socket sits in a
+// directory the engine can be resumed from. It returns the channel that stops
+// the keeper, or nil when no keeper was started. An Egress that is some other
+// program's socket is only dialed, never restarted.
+func (r *Relay) startEgressKeeper() chan struct{} {
+	if !r.KeepEgress || r.Egress == "" {
+		return nil
+	}
+	dir := filepath.Dir(r.Egress)
+	if !engine.Resumable(dir) {
+		return nil
+	}
+	k := engine.NewKeeper(dir, r.say)
+	stop := make(chan struct{})
+	r.mu.Lock()
+	r.keeper = k
+	r.mu.Unlock()
+	go k.Run(stop)
+	return stop
+}
+
+// egressMissed tells the engine's keeper, if there is one, that an egress
+// crossing could not reach the engine.
+func (r *Relay) egressMissed() {
+	r.mu.Lock()
+	k := r.keeper
+	r.mu.Unlock()
+	if k != nil {
+		k.Poke()
+	}
+}
+
 // egress serves one egress crossing: it dials the host proxy's socket for this
 // crossing alone and couples the two. The dial is held like a carried one —
 // the proxy restarting mid-crossing answers the crossing that caught it down —
-// and a crossing that outwaits DialWait is closed by itself.
+// and a crossing that outwaits DialWait is closed by itself. A dial that fails
+// pokes the engine's keeper, so an engine that died is started again while
+// this crossing still waits for it.
 func (r *Relay) egress(conn net.Conn, br *bufio.Reader, h Header) {
 	if len(h.Args) != 0 {
 		_ = WriteReply(conn, fmt.Errorf("door: %s takes no arguments", VerbEgress))
@@ -62,7 +100,7 @@ func (r *Relay) egress(conn net.Conn, br *bufio.Reader, h Header) {
 		_ = conn.Close()
 		return
 	}
-	host, err := r.dialHeld(r.Egress)
+	host, err := r.dialHeld(r.Egress, r.egressMissed)
 	if err != nil {
 		r.say("egress: %s did not answer for %s: %v", r.Egress, r.DialWait, err)
 		_ = WriteBusy(conn, fmt.Errorf("door: the egress proxy did not answer"))

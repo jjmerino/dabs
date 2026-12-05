@@ -61,7 +61,7 @@ var commandDocs = map[string]cmdDoc{
 	"prune": {Help: "reclaim built box images (they rebuild on the next build); --dry lists what exists, --force removes even images a live box uses", Args: "prune [--dry] [--force]"},
 	"services": {
 		Help:       "list the services the boxes publish — name, type, box and instance, the host address `services serve` gives it, and its state (up | down | conflict, when another box owns the name). `services serve` forwards each one from a stable 127.0.0.1 port (a name keeps its port across boxes) and serves an index of them at 127.0.0.1:28080 until interrupted. A box whose recipe says `publish: true` publishes by running the in-box forwarder: `forward publish <name> --type webui|general --port <n>` (name: [a-z0-9._-], starting with a letter or digit, max 64 bytes)",
-		Args:       "services [serve | relay --door <sock> [--dir <dir>] [--egress <sock>] [--carry <listen>=<dial>]...]",
+		Args:       "services [serve | keep [--every <seconds>] | relay --door <sock> [--dir <dir>] [--egress <sock>] [--carry <listen>=<dial>]...]",
 		NotesTitle: "the relay:",
 		Notes: "" +
 			"`services relay` answers ONE box's crossings. dabs starts it when it boots a\n" +
@@ -70,7 +70,10 @@ var commandDocs = map[string]cmdDoc{
 			"socket the door's EGRESS crossings couple to, and each --carry is one recipe\n" +
 			"`socket:` — the relay listens at <listen> (what the box's mount is\n" +
 			"established against) and dials <dial>, the host program's own socket, fresh\n" +
-			"for every connection. It is reaped with the box; nothing needs to run it by hand.",
+			"for every connection. It is reaped with the box; nothing needs to run it by hand.\n" +
+			"`services keep` starts again, with the same arguments, the relay of any box\n" +
+			"whose door stops answering, and records each restart on the box (dabs info).\n" +
+			"The relay in turn restarts the box's proxy engine when it stops accepting.",
 	},
 	"version": {Help: "print which dabs this is, as one line: the release tag of a released binary, else the commit a source build came from", Args: "version"},
 	"servers": {Help: "manage registered servers: servers [ls] | add <name> [host] | rm <name>", Args: "servers [ls | add <name> [host] | rm <name>]"},

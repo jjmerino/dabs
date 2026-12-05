@@ -3523,3 +3523,57 @@ func TestRecipeUserReachesDriver(t *testing.T) {
 		t.Errorf("Up user = %q, want 1000:1000", got)
 	}
 }
+
+// CONTRACT: a mount that holds the host temp directory, where every box's
+// proxy engine keeps its CA key, config and module copies, is refused for any
+// box, and the box is never brought up.
+func TestRecipeMountOfTheEngineTempDirIsRefused(t *testing.T) {
+	for _, host := range []string{"/", "/tmp", os.TempDir()} {
+		y := `recipes:
+  m:
+    image: img
+    command: [run, it]
+    sources:
+      - mount: ` + host + `
+        path: /work
+`
+		fd := baseData()
+		fd.exists[host] = true
+		drv := &fakeDriver{built: map[string]bool{"img": true}}
+		err := newReal(y, fd, drv).Recipe(params.Recipe{Name: "m"})
+		if err == nil || !strings.Contains(err.Error(), "proxy engine") {
+			t.Errorf("mount %s: Recipe = %v, want a refusal naming the proxy engine", host, err)
+		}
+		if len(drv.ups) != 0 {
+			t.Errorf("mount %s: the box was brought up", host)
+		}
+	}
+}
+
+// CONTRACT: a mount that holds the engine directory of a box that is up is
+// refused even when that directory is not in this process's temp directory.
+// A box booted by a process with another TMPDIR keeps its engine (CA key,
+// config, module copies) there.
+func TestRecipeMountOfAnotherBoxsEngineDirIsRefused(t *testing.T) {
+	const otherTmp = "/home/t/svc-tmp"
+	y := `recipes:
+  m:
+    image: img
+    command: [run, it]
+    sources:
+      - mount: ` + otherTmp + `
+        path: /work
+`
+	fd := baseData()
+	fd.exists[otherTmp] = true
+	_ = fd.WriteFile("/home/t/.dabs/nodes/box-other/"+nodeFileName,
+		[]byte(`{"id":"box-other","kind":"box","recipe":"r","created":"2026-12-05T00:00:00Z","instance":"i","proxyPid":7,"proxyDir":"`+otherTmp+`/dabs-proxy-1"}`), 0o600)
+	drv := &fakeDriver{built: map[string]bool{"img": true}}
+	err := newReal(y, fd, drv).Recipe(params.Recipe{Name: "m"})
+	if err == nil || !strings.Contains(err.Error(), "proxy engine") {
+		t.Errorf("Recipe = %v, want a refusal naming the proxy engine", err)
+	}
+	if len(drv.ups) != 0 {
+		t.Error("the box was brought up")
+	}
+}

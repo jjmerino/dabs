@@ -164,9 +164,10 @@ func parseLs(args []string) (params.Ls, error) {
 	return p, nil
 }
 
-// parseServices parses `dabs services [serve | relay --door <sock> [--dir
-// <dir>] [--egress <sock>] [--carry <listen>=<dial>]...]`. Listing is the bare
-// verb; `serve` takes nothing else; `relay` answers one named box's door:
+// parseServices parses `dabs services [serve | keep [--every <seconds>] | relay
+// --door <sock> [--dir <dir>] [--egress <sock>] [--carry <listen>=<dial>]...]`.
+// Listing is the bare verb; `serve` takes nothing else; `keep` takes how many
+// seconds apart it checks every box's door; `relay` answers one named box's door:
 // --dir names the registry a box that may publish gets (without it a publish
 // is refused by name), --egress names the proxy engine's socket EGRESS
 // crossings couple to, and each --carry is one host socket the relay carries
@@ -177,7 +178,7 @@ func parseServices(args []string) (params.Services, error) {
 	if wantsHelp(args) {
 		return p, HelpRequestedError{helpText("services", newFlagSet("services"))}
 	}
-	badArgs := BadArgsError{Cmd: "services", Reason: "usage: services [serve | relay --door <sock> [--dir <dir>] [--egress <sock>] [--carry <listen>=<dial>]...]"}
+	badArgs := BadArgsError{Cmd: "services", Reason: "usage: services [serve | keep [--every <seconds>] | relay --door <sock> [--dir <dir>] [--egress <sock>] [--carry <listen>=<dial>]...]"}
 	switch {
 	case len(args) == 0:
 	case args[0] == "serve":
@@ -199,6 +200,16 @@ func parseServices(args []string) (params.Services, error) {
 			return params.Services{}, badArgs
 		}
 		p.Relay, p.Door, p.Dir, p.Egress, p.Carries = true, *doorPath, *dir, *egress, carries
+	case args[0] == "keep":
+		fs := newFlagSet("services")
+		every := fs.Int("every", 0, "seconds between checks of every box's door (default 5)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return params.Services{}, BadArgsError{Cmd: "services", Reason: err.Error()}
+		}
+		if *every < 0 || fs.NArg() != 0 {
+			return params.Services{}, badArgs
+		}
+		p.Keep, p.Every = true, *every
 	default:
 		return params.Services{}, badArgs
 	}

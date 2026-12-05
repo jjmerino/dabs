@@ -29,12 +29,15 @@ type Real struct {
 	// unrelay stops a box's door relay by the pid its node records; the default
 	// kills its process group (see WithRelayReaper).
 	unrelay func(pid int)
+	// probeDoor asks a box door whether its relay answers; the default sends a
+	// PING (see WithDoorProbe).
+	probeDoor func(doorPath string) error
 }
 
 // New returns actions backed by the given drivers (listed in order), the
 // image filesystem, and the host-effects layer.
 func New(drivers map[string]sandbox.Driver, order []string, images fs.FS, d data.Data) Real {
-	return Real{drivers: drivers, order: order, images: images, data: d, confirm: tui.Confirm, relay: spawnRelay, unrelay: reapRelay}
+	return Real{drivers: drivers, order: order, images: images, data: d, confirm: tui.Confirm, relay: spawnRelay, unrelay: reapRelay, probeDoor: pingDoor}
 }
 
 // WithConfirm returns a copy of r whose look-before-run gate is fn, so tests can
@@ -73,6 +76,14 @@ func (r Real) WithRelayExecutable(path string) Real {
 // records.
 func (r Real) WithRelayReaper(fn func(pid int)) Real {
 	r.unrelay = fn
+	return r
+}
+
+// WithDoorProbe returns a copy of r that asks whether a box door answers with
+// fn instead of sending it a PING, so a test can drive Mend without a relay
+// process. fn returns nil when the door answers.
+func (r Real) WithDoorProbe(fn func(doorPath string) error) Real {
+	r.probeDoor = fn
 	return r
 }
 

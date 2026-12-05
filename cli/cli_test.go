@@ -520,6 +520,36 @@ func TestServicesParsesItsSubcommands(t *testing.T) {
 	}
 }
 
+// CONTRACT: `services keep` keeps every box's relay answering, every
+// --every seconds when given; it takes no other arguments.
+func TestServicesKeepParses(t *testing.T) {
+	for _, tc := range []struct {
+		args      []string
+		wantEvery int
+		wantErr   bool
+	}{
+		{args: []string{"keep"}},
+		{args: []string{"keep", "--every", "10"}, wantEvery: 10},
+		{args: []string{"keep", "--every", "-1"}, wantErr: true},
+		{args: []string{"keep", "extra"}, wantErr: true},
+	} {
+		f := &fakeActions{}
+		err := New(f).Run(append([]string{"services"}, tc.args...))
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("services %v = nil, want a usage error", tc.args)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("services %v: %v", tc.args, err)
+		}
+		if len(f.services) != 1 || !f.services[0].Keep || f.services[0].Every != tc.wantEvery {
+			t.Errorf("services %v → %+v, want Keep every %d", tc.args, f.services, tc.wantEvery)
+		}
+	}
+}
+
 // flagValue returns the value following a flag in args, or "".
 func flagValue(args []string, flag string) string {
 	for i, a := range args {

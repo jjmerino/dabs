@@ -11,6 +11,7 @@
 //	DABS-DOOR/1 PUBLISH <name> <type> <port>
 //	DABS-DOOR/1 STREAM <id>
 //	DABS-DOOR/1 EGRESS
+//	DABS-DOOR/1 PING
 //
 // which the relay answers with one reply line
 //
@@ -35,8 +36,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 const (
@@ -63,7 +67,41 @@ const (
 	// VerbStream opens one carrying crossing, claiming the id the relay asked
 	// for on a held PUBLISH crossing. Args: id.
 	VerbStream = "STREAM"
+	// VerbPing asks whether the relay is answering. The relay replies OK and
+	// closes the crossing; nothing else happens. No arguments.
+	VerbPing = "PING"
 )
+
+// Ping opens a PING crossing on the door at doorPath and reads the reply,
+// giving up after wait. It returns nil when the relay answered. Any reply
+// counts, an ERR included: a relay built before PING existed refuses the verb
+// by name, and a refusal is an answer that only a live relay can give.
+func Ping(doorPath string, wait time.Duration) error {
+	conn, err := net.DialTimeout("unix", doorPath, wait)
+	if errors.Is(err, syscall.EAGAIN) {
+		// On Linux a unix socket whose accept queue is full refuses a dial
+		// with EAGAIN. Only a live listener has a queue to fill, so a relay
+		// too busy to accept this crossing is still a relay that answers.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(wait)); err != nil {
+		return err
+	}
+	if err := WriteHeader(conn, Header{Verb: VerbPing}); err != nil {
+		return err
+	}
+	err = ReadReply(bufio.NewReader(conn))
+	var refused RefusedError
+	var busy BusyError
+	if errors.As(err, &refused) || errors.As(err, &busy) {
+		return nil
+	}
+	return err
+}
 
 // VerbEgress is declared in egress.go beside what serves it.
 

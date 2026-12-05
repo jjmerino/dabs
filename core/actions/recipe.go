@@ -753,6 +753,25 @@ func (r Real) buildBox(drv sandbox.Driver, recipeName, boxID, tip string, rec re
 			mounts = append(mounts, sandbox.Mount{Host: rs.origin, Path: boxPath, RO: s.RO})
 		}
 	}
+	// Every box's proxy engine keeps its CA key, config and module copies in
+	// the host's temp directory. A mount that holds that directory, read-only
+	// or not, would let this box read them, or rewrite the code another box's
+	// engine imports when it restarts. The engine directories of the boxes up
+	// now are checked by name as well: one booted by a process with another
+	// TMPDIR is not in this process's temp directory.
+	var engineDirs []string
+	if nodes, err := r.listNodes(); err == nil {
+		for _, n := range nodes {
+			if n.ProxyDir != "" {
+				engineDirs = append(engineDirs, n.ProxyDir)
+			}
+		}
+	}
+	for _, m := range mounts {
+		if proxy.ReachesEngineDirs(m.Host, engineDirs...) {
+			return "", fmt.Errorf("recipe %q: mount %s holds the temp directory where dabs keeps every box's proxy engine (CA key, config, module code); mount a narrower directory", recipeName, m.Host)
+		}
+	}
 	// A non-empty proxies chain makes the engine the box's only way out: start
 	// it, mount its CA, point the box's HTTP_PROXY at the in-box forwarder. The
 	// engine runs for the box's lifetime; its PID/dir are recorded on the box
@@ -804,6 +823,7 @@ func (r Real) buildBox(drv sandbox.Driver, recipeName, boxID, tip string, rec re
 	// listener that restarts is reached again on the next dial, instead of one
 	// dial in the gap finishing the mount for the box's life.
 	relayPID := 0
+	var relayRec *NodeRelay
 	boxDoor := sandbox.Mount{}
 	if rec.Publish || egressSock != "" || len(sockets) > 0 {
 		svcDir := ""
@@ -854,6 +874,7 @@ func (r Real) buildBox(drv sandbox.Driver, recipeName, boxID, tip string, rec re
 			return "", fmt.Errorf("recipe %q: %w", recipeName, derr)
 		}
 		relayPID = pid
+		relayRec = newNodeRelay(doorPath, svcDir, egressSock, carries)
 		sockets = carried
 		// The relay is listening now, but the box node that carries its pid is not
 		// written until the box is up: until then nothing else can reap it.
@@ -910,6 +931,7 @@ func (r Real) buildBox(drv sandbox.Driver, recipeName, boxID, tip string, rec re
 	}
 	box.ProxyPID, box.ProxyDir = proxyPID, proxyDir
 	box.RelayPID = relayPID
+	box.Relay = relayRec
 	if err := r.writeNode(box); err != nil {
 		return "", err
 	}

@@ -11,6 +11,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/jjmerino/dabs/egressforwarder/engine"
 )
 
 // The relay is the HOST side of one box's door: it owns the listening socket
@@ -82,6 +84,11 @@ type Relay struct {
 	// Egress is the host proxy's socket an EGRESS crossing is coupled to, ""
 	// for a box with no proxy egress (see egress.go). Set before Open.
 	Egress string
+	// KeepEgress has Serve keep the proxy engine behind Egress running: when
+	// Egress is the socket of an engine that can be resumed, a keeper restarts
+	// the engine whenever it stops accepting connections, for as long as Serve
+	// runs (see egress.go). Run sets it. Set before Serve.
+	KeepEgress bool
 
 	dir string // the registry directory, on the host; "" for a box that may not publish
 	log io.Writer
@@ -104,6 +111,7 @@ type Relay struct {
 	closed    bool
 	published map[string]*publication
 	next      uint64
+	keeper    *engine.Keeper // keeps the engine behind Egress running; nil when nothing does
 }
 
 // NewRelay returns a relay that publishes into dir and reports what it does to
@@ -127,6 +135,7 @@ func Run(doorPath, dir, egress string, carries []Carry, log io.Writer) error {
 	r := NewRelay(dir, log)
 	r.Carries = carries
 	r.Egress = egress
+	r.KeepEgress = true
 	if err := r.Open(doorPath); err != nil {
 		return err
 	}
@@ -198,9 +207,14 @@ func (r *Relay) Open(doorPath string) error {
 // claimDoor takes the exclusive claim on a door, as a lock file beside it. The
 // kernel releases the lock when the holder's process dies, so a relay that was
 // killed leaves the door claimable rather than locked for ever.
+//
+// The lock file sits beside the door in the box node's tmp space, which a box
+// can have mounted writable, and a relay is started again while its box runs.
+// A symlink the box put there is refused rather than followed, so a relay
+// never creates a file at a host path the box named.
 func claimDoor(doorPath string) (*os.File, error) {
 	lockPath := doorPath + ".lock"
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("door: claim %s: %w", lockPath, err)
 	}
@@ -222,6 +236,9 @@ func (r *Relay) Serve() error {
 	}
 	for i, c := range r.Carries {
 		go r.serveCarry(c, carryLns[i])
+	}
+	if stop := r.startEgressKeeper(); stop != nil {
+		defer close(stop)
 	}
 	// wait is where the current run of accept failures has backed off to; zero
 	// means accepting is healthy, and is what makes the report below one per
@@ -346,6 +363,9 @@ func (r *Relay) cross(conn net.Conn) {
 		r.stream(conn, br, h)
 	case VerbEgress:
 		r.egress(conn, br, h)
+	case VerbPing:
+		_ = WriteReply(conn, nil)
+		_ = conn.Close()
 	default:
 		_ = WriteReply(conn, fmt.Errorf("door: %q is not a verb this door knows", h.Verb))
 		_ = conn.Close()

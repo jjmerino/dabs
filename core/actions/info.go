@@ -77,11 +77,48 @@ func (r Real) Info(p params.Info) error {
 	b.WriteString("\n" + tui.Heading("spaces:") + "\n")
 	b.WriteString(tui.Indent(tui.Rows(nil, spaceRows), 2) + "\n")
 
+	// The host-side processes a box depends on while it is up, whether each
+	// answers now, and how often each was started again (see mend.go).
+	if n.Kind == KindBox {
+		if rows := renderSidecars(r.readSidecars(n)); len(rows) > 0 {
+			b.WriteString("\n" + tui.Heading("sidecars:") + "\n")
+			b.WriteString(tui.Indent(tui.Rows(nil, rows), 2) + "\n")
+		}
+	}
+
 	b.WriteString("\n" + tui.Heading("recipe:") + "\n")
 	b.WriteString(tui.Indent(r.renderRecipe(n), 2) + "\n")
 
 	fmt.Fprint(os.Stdout, b.String())
 	return nil
+}
+
+// renderSidecars renders a box's relay and engine for `dabs info`: one row each,
+// with its pid, whether it answers, and its restarts, the last one's time and
+// reason, and why it failed when it did.
+func renderSidecars(s BoxSidecars) [][]string {
+	var rows [][]string
+	for _, side := range []struct {
+		name string
+		st   *SidecarStatus
+	}{{"relay", s.Relay}, {"engine", s.Engine}} {
+		if side.st == nil {
+			continue
+		}
+		state := tui.Warn("not answering")
+		if side.st.Answering {
+			state = tui.Success("answering")
+		}
+		cell := fmt.Sprintf("pid %d, %s, restarts %d", side.st.PID, state, side.st.Restarts)
+		if side.st.LastRestart != "" {
+			cell += fmt.Sprintf(" (last %s: %s)", side.st.LastRestart, side.st.LastReason)
+		}
+		if side.st.LastError != "" {
+			cell += ", " + tui.Warn("last restart failed: %s", side.st.LastError)
+		}
+		rows = append(rows, []string{tui.Muted(side.name), cell})
+	}
+	return rows
 }
 
 // spaceStatus is a space cell's human word for `dabs info`: a space that holds

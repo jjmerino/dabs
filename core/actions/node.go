@@ -65,6 +65,11 @@ type Node struct {
 	// process reap the relay when the box comes down. Zero when the box has no
 	// door.
 	RelayPID int `json:"relayPid,omitempty"`
+	// Relay is what the box's door relay was started with, so that a relay
+	// which stopped answering is started again with the same configuration,
+	// and the record of each such restart (see mend.go). Nil on a box with no
+	// door, and on nodes written before it was recorded.
+	Relay *NodeRelay `json:"relay,omitempty"`
 }
 
 // NodeKind is what a node marks. The chain a recipe builds is constrained to

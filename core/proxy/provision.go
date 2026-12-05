@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/jjmerino/dabs/core/recipe"
@@ -66,7 +67,7 @@ func Provision(drv sandbox.Driver, recipeName string, egress recipe.Egress, reci
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp("", "dabs-proxy-")
+	dir, err := os.MkdirTemp("", engineDirPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -171,12 +172,91 @@ func buildChain(recipeName string, hops []recipe.ProxyHop, expandPath func(strin
 // this works from any dabs process, including a `dabs rm` that never started the
 // engine. A zero pid means the box had no proxy. Call it BEFORE the node record
 // is removed, or the pid is lost.
+//
+// The engine running now may not be the one pid names: the box's relay
+// restarts an engine that stopped answering, and the restarted engine's pid is
+// in the directory's engine.PIDFile. Both are stopped. Stop the relay first,
+// or it may start an engine again between this kill and the removal of dir.
 func Reap(pid int, dir string) {
 	if pid == 0 {
 		return
 	}
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 	if dir != "" {
+		if now := engine.ReadPID(dir); now > 0 && now != pid {
+			_ = syscall.Kill(-now, syscall.SIGKILL)
+		}
 		_ = os.RemoveAll(dir)
 	}
+}
+
+// engineDirPrefix names each box's engine directory in the host's temp
+// directory (see Provision).
+const engineDirPrefix = "dabs-proxy-"
+
+// ReachesEngineDirs reports whether the host directory host, mounted into a
+// box, would put an engine directory inside the box: host is the temp
+// directory that holds them (os.TempDir, or /tmp), a directory above it, or
+// one inside an engine directory. An engine directory holds the CA's private
+// key, the engine's config and boot record, and the copies of its module hops
+// that the engine imports on a restart; it is mode 0700, which does not stop a
+// box that runs as the host user, or as root over a bind mount. The recipe
+// lifecycle refuses such a mount for every box, whatever its egress, since a
+// box can reach another box's engine directory as well as its own.
+//
+// engineDirs are the engine directories of the boxes that exist now (each box
+// node's ProxyDir). Provision makes an engine directory in the temp directory
+// of the process that booted the box, and TMPDIR differs between processes
+// (an operator's shell, a launchd or systemd service, a program embedding
+// dabs), so the temp directory of the process asking may not be the one that
+// holds another box's engine. A host that holds one of engineDirs, or lies
+// inside one, reaches it.
+func ReachesEngineDirs(host string, engineDirs ...string) bool {
+	h := realPath(host)
+	for _, d := range engineDirs {
+		if d == "" {
+			continue
+		}
+		if e := realPath(d); within(h, e) || within(e, h) {
+			return true
+		}
+	}
+	roots := []string{realPath(os.TempDir()), realPath("/tmp")}
+	for _, root := range roots {
+		if within(h, root) {
+			return true
+		}
+		if within(root, h) {
+			rel, err := filepath.Rel(root, h)
+			if err == nil {
+				first, _, _ := strings.Cut(rel, string(filepath.Separator))
+				if strings.HasPrefix(first, engineDirPrefix) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// realPath returns p, absolute, with its symlinks resolved as far as they
+// exist.
+func realPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	return abs
+}
+
+// within reports whether target is root or lies under it.
+func within(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }

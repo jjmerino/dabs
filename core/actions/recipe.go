@@ -756,9 +756,19 @@ func (r Real) buildBox(drv sandbox.Driver, recipeName, boxID, tip string, rec re
 	// Every box's proxy engine keeps its CA key, config and module copies in
 	// the host's temp directory. A mount that holds that directory, read-only
 	// or not, would let this box read them, or rewrite the code another box's
-	// engine imports when it restarts.
+	// engine imports when it restarts. The engine directories of the boxes up
+	// now are checked by name as well: one booted by a process with another
+	// TMPDIR is not in this process's temp directory.
+	var engineDirs []string
+	if nodes, err := r.listNodes(); err == nil {
+		for _, n := range nodes {
+			if n.ProxyDir != "" {
+				engineDirs = append(engineDirs, n.ProxyDir)
+			}
+		}
+	}
 	for _, m := range mounts {
-		if proxy.ReachesEngineDirs(m.Host) {
+		if proxy.ReachesEngineDirs(m.Host, engineDirs...) {
 			return "", fmt.Errorf("recipe %q: mount %s holds the temp directory where dabs keeps every box's proxy engine (CA key, config, module code); mount a narrower directory", recipeName, m.Host)
 		}
 	}

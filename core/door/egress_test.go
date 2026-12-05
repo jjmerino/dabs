@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -162,5 +163,26 @@ func TestPingTellsALiveRelayFromADeadOne(t *testing.T) {
 	_ = r.Close()
 	if err := door.Ping(doorPath, time.Second); err == nil {
 		t.Fatal("a closed relay's door answered PING")
+	}
+}
+
+// CONTRACT: a relay does not follow a symlink at its door's lock file. The
+// lock sits in the box node's tmp space, which a box can have mounted
+// writable, and a relay is started again while the box runs; following the
+// link would create a file at a host path the box named.
+func TestDoorClaimDoesNotFollowASymlink(t *testing.T) {
+	dir := sockDir(t)
+	target := filepath.Join(sockDir(t), "planted")
+	doorPath := filepath.Join(dir, "door.sock")
+	if err := os.Symlink(target, doorPath+".lock"); err != nil {
+		t.Fatal(err)
+	}
+	r := door.NewRelay("", io.Discard)
+	if err := r.Open(doorPath); err == nil {
+		_ = r.Close()
+		t.Fatal("a relay opened a door whose lock file is a symlink")
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("the relay created the symlink's target (lstat: %v)", err)
 	}
 }

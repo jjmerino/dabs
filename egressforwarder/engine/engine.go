@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -362,12 +363,44 @@ func readPinned(dir string) (engineConfig, bootRecord, bool) {
 func changedSources(cfg engineConfig) []string {
 	var out []string
 	for src, want := range cfg.ModuleSources {
-		if b, err := os.ReadFile(src); err != nil || sumBytes(b) != want {
+		if got, ok := sumSource(src); !ok || got != want {
 			out = append(out, src)
 		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+// maxSourceBytes is the largest module source sumSource reads. A larger file
+// counts as changed; no module hop's source is near it.
+const maxSourceBytes = 64 << 20
+
+// sumSource returns the hex SHA-256 of the regular file at src, and false
+// when src is not one (a symlink, a FIFO, a device, gone) or is larger than
+// maxSourceBytes.
+//
+// A module source may sit in a directory a box has mounted writable, and the
+// keeper that resumes the engine runs in the box's relay. Reading the source
+// as os.ReadFile would let the box stall every restart of its engine on a
+// FIFO, or exhaust the relay's memory with a symlink to /dev/zero. The file
+// is opened without following a symlink and without waiting, checked to be a
+// regular file, and read up to the limit.
+func sumSource(src string) (string, bool) {
+	f, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > maxSourceBytes {
+		return "", false
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxSourceBytes+1))
+	if err != nil || n > maxSourceBytes {
+		return "", false
+	}
+	return hex.EncodeToString(h.Sum(nil)), true
 }
 
 // sumBytes returns the hex SHA-256 of b.

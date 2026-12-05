@@ -207,9 +207,14 @@ func (r *Relay) Open(doorPath string) error {
 // claimDoor takes the exclusive claim on a door, as a lock file beside it. The
 // kernel releases the lock when the holder's process dies, so a relay that was
 // killed leaves the door claimable rather than locked for ever.
+//
+// The lock file sits beside the door in the box node's tmp space, which a box
+// can have mounted writable, and a relay is started again while its box runs.
+// A symlink the box put there is refused rather than followed, so a relay
+// never creates a file at a host path the box named.
 func claimDoor(doorPath string) (*os.File, error) {
 	lockPath := doorPath + ".lock"
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("door: claim %s: %w", lockPath, err)
 	}

@@ -530,3 +530,40 @@ func TestLiveModuleImportingThroughASymlinkRunsFromTheCopy(t *testing.T) {
 		t.Errorf("%s resolves to %s, outside the copy", link, target)
 	}
 }
+
+// CONTRACT: checking whether a module source changed since boot neither waits
+// on nor follows what a box put in its place. The source can be in a
+// directory a box mounts writable, and the check runs in the box's relay on
+// every restart: a FIFO would stall the restart, and a symlink is how a box
+// would point the check at /dev/zero and exhaust the relay's memory. Both
+// count as a changed source, even a symlink to a file with the boot content.
+func TestChangedSourcesDoesNotBlockOrFollowSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "hook.ts")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	same := filepath.Join(dir, "same.ts")
+	writeFile(t, same, "export default {}\n")
+	link := filepath.Join(dir, "dep.ts")
+	if err := os.Symlink(same, link); err != nil {
+		t.Fatal(err)
+	}
+	cfg := engineConfig{ModuleSources: map[string]string{
+		fifo: "x",
+		link: sumBytes([]byte("export default {}\n")),
+	}}
+	done := make(chan []string, 1)
+	go func() { done <- changedSources(cfg) }()
+	select {
+	case got := <-done:
+		if len(got) != 2 {
+			t.Fatalf("changedSources = %v, want the FIFO and the symlink counted as changed", got)
+		}
+	case <-time.After(3 * time.Second):
+		if f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			_ = f.Close()
+		}
+		t.Fatal("changedSources blocked on a FIFO at a module source")
+	}
+}

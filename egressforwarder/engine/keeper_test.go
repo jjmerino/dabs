@@ -2,9 +2,11 @@ package engine
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -132,5 +134,39 @@ func TestKeeperPauseIsBounded(t *testing.T) {
 		if got := k.computePause(); got != want {
 			t.Errorf("pause after %d restarts = %s, want %s", streak, got, want)
 		}
+	}
+}
+
+// CONTRACT: when a restart fails, what the keeper says (into the relay's log,
+// which sits in the box node's tmp space and can be mounted into the box)
+// does not carry the engine's log. The engine log holds what the engine and
+// its hook modules print, such as a hook's error message; the full error
+// goes to the status file in the engine's own directory.
+func TestAFailedRestartDoesNotCopyTheEngineLogToTheRelayLog(t *testing.T) {
+	const secret = "s3cret-hook-output"
+	bin := t.TempDir()
+	fake := "#!/bin/sh\nd=$(dirname \"$1\")\necho \"warning: onRequest hook failed for api.example: token " + secret + "\"\n" +
+		"if [ -f \"$d/booted\" ]; then exit 1; fi\ntouch \"$d/booted\"\ntouch \"$d/engine.sock\"\nexec sleep 30\n"
+	if err := os.WriteFile(filepath.Join(bin, "bun"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dir := t.TempDir()
+	e, err := Start(dir, Policy{}, nil)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(e.Stop)
+	// The fake engine's socket is a plain file, so the keeper finds it dead.
+	var said bytes.Buffer
+	k := NewKeeper(dir, func(format string, args ...any) { fmt.Fprintf(&said, format+"\n", args...) })
+	if k.Check() {
+		t.Fatal("the restart of an engine that exits at once was reported as working")
+	}
+	if strings.Contains(said.String(), secret) {
+		t.Fatalf("the keeper copied the engine log into what it says:\n%s", said.String())
+	}
+	if st := k.Status(); !strings.Contains(st.LastError, secret) {
+		t.Fatalf("the status file lost why the restart failed: %q", st.LastError)
 	}
 }

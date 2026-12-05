@@ -193,8 +193,15 @@ func (k *Keeper) Check() bool {
 	k.record()
 	e, rerr := Resume(k.dir)
 	if rerr != nil {
+		// The error can carry the tail of the engine's log, which holds what
+		// the engine and its hook modules print, appended across restarts:
+		// hook error messages, whose text a credential-injecting module
+		// controls, and upstream errors. say writes to the relay's log, in
+		// the box node's tmp space, which the box can have mounted. The full
+		// error goes to the status file in the engine's own directory; the
+		// relay's log only points there.
 		k.status.LastError = rerr.Error()
-		k.say("egress: the engine did not restart: %v", rerr)
+		k.say("egress: the engine did not restart; why is in %s and %s", filepath.Join(k.dir, StatusFile), filepath.Join(k.dir, logFileName))
 	} else {
 		k.status.PID = e.PID
 		k.say("egress: the engine is answering again (pid %d, restart %d)", e.PID, k.status.Restarts)

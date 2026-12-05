@@ -3549,3 +3549,31 @@ func TestRecipeMountOfTheEngineTempDirIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// CONTRACT: a mount that holds the engine directory of a box that is up is
+// refused even when that directory is not in this process's temp directory.
+// A box booted by a process with another TMPDIR keeps its engine (CA key,
+// config, module copies) there.
+func TestRecipeMountOfAnotherBoxsEngineDirIsRefused(t *testing.T) {
+	const otherTmp = "/home/t/svc-tmp"
+	y := `recipes:
+  m:
+    image: img
+    command: [run, it]
+    sources:
+      - mount: ` + otherTmp + `
+        path: /work
+`
+	fd := baseData()
+	fd.exists[otherTmp] = true
+	_ = fd.WriteFile("/home/t/.dabs/nodes/box-other/"+nodeFileName,
+		[]byte(`{"id":"box-other","kind":"box","recipe":"r","created":"2026-12-05T00:00:00Z","instance":"i","proxyPid":7,"proxyDir":"`+otherTmp+`/dabs-proxy-1"}`), 0o600)
+	drv := &fakeDriver{built: map[string]bool{"img": true}}
+	err := newReal(y, fd, drv).Recipe(params.Recipe{Name: "m"})
+	if err == nil || !strings.Contains(err.Error(), "proxy engine") {
+		t.Errorf("Recipe = %v, want a refusal naming the proxy engine", err)
+	}
+	if len(drv.ups) != 0 {
+		t.Error("the box was brought up")
+	}
+}

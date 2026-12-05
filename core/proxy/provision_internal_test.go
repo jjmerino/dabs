@@ -68,3 +68,20 @@ func TestReachesEngineDirs(t *testing.T) {
 		}
 	}
 }
+
+// CONTRACT: a known engine directory outside the temp directory is reached by
+// a mount that holds it or lies inside it, and not by one beside it.
+func TestReachesNamedEngineDirs(t *testing.T) {
+	eng := "/srv/other-tmp/dabs-proxy-9"
+	for host, want := range map[string]bool{
+		"/srv/other-tmp":           true,
+		"/srv":                     true,
+		eng:                        true,
+		eng + "/ca":                true,
+		"/srv/other-tmp/unrelated": false,
+	} {
+		if got := ReachesEngineDirs(host, eng); got != want {
+			t.Errorf("ReachesEngineDirs(%s, %s) = %v, want %v", host, eng, got, want)
+		}
+	}
+}

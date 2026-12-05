@@ -80,9 +80,7 @@ func spawnRelay(doorPath, dir, logPath, egress string, carries []door.Carry) (in
 // hangs whoever reads its output. It logs to a file and leads its own session,
 // so reaping its pid takes the whole thing.
 func spawnRelayFrom(exe, doorPath, dir, logPath, egress string, carries []door.Carry) (int, error) {
-	// Appended to, not truncated: a relay started again for a live box keeps
-	// what the previous one wrote before it stopped.
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logFile, err := openRelayLog(logPath)
 	if err != nil {
 		return 0, fmt.Errorf("door relay: %w", err)
 	}
@@ -119,13 +117,59 @@ func spawnRelayFrom(exe, doorPath, dir, logPath, egress string, carries []door.C
 	}
 	reapRelay(pid)
 	// The relay's own log says what stopped it; a bare timeout says nothing.
-	return 0, fmt.Errorf("door relay did not open %s: %s", doorPath, relayLogTail(logPath))
+	return 0, fmt.Errorf("door relay did not open %s: %s", doorPath, relayLogTail(logFile))
 }
 
-// relayLogTail returns the last lines a relay wrote, for an error message.
-func relayLogTail(path string) string {
-	b, err := os.ReadFile(path)
-	if err != nil || len(strings.TrimSpace(string(b))) == 0 {
+// relayLogTailBytes is how much of the end of a relay log relayLogTail reads.
+const relayLogTailBytes = 64 << 10
+
+// openRelayLog opens a box's relay log for the relay to append to, creating
+// it when it is missing. It is appended to, not truncated: a relay started
+// again for a live box keeps what the previous one wrote before it stopped.
+//
+// The log sits in the box node's tmp space, which a box can have mounted
+// writable (a detached command's log directory is that space), and Mend
+// starts a relay again while the box runs; the box can force that by removing
+// its door socket. So the box may have put something else at logPath. A
+// symlink there is refused, not followed: following it would have this
+// process create or append to whichever host file the box named, with lines
+// the box partly chooses (a refused crossing logs the box's opening line).
+// Anything but a regular file is refused as well, and the open does not wait:
+// a FIFO there would otherwise hold the open, and with it every box Keep
+// mends after this one, for as long as nothing reads it.
+func openRelayLog(logPath string) (*os.File, error) {
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_RDWR|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("relay log %s is not a regular file", logPath)
+	}
+	return f, nil
+}
+
+// relayLogTail returns the last lines a relay wrote to f, for an error
+// message. It reads at most relayLogTailBytes from the end of f, through the
+// descriptor openRelayLog checked rather than by path.
+func relayLogTail(f *os.File) string {
+	st, err := f.Stat()
+	if err != nil {
+		return "(the relay said nothing)"
+	}
+	off := st.Size() - relayLogTailBytes
+	if off < 0 {
+		off = 0
+	}
+	b := make([]byte, st.Size()-off)
+	n, _ := f.ReadAt(b, off)
+	b = b[:n]
+	if len(strings.TrimSpace(string(b))) == 0 {
 		return "(the relay said nothing)"
 	}
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")

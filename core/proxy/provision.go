@@ -203,8 +203,24 @@ const engineDirPrefix = "dabs-proxy-"
 // box that runs as the host user, or as root over a bind mount. The recipe
 // lifecycle refuses such a mount for every box, whatever its egress, since a
 // box can reach another box's engine directory as well as its own.
-func ReachesEngineDirs(host string) bool {
+//
+// engineDirs are the engine directories of the boxes that exist now (each box
+// node's ProxyDir). Provision makes an engine directory in the temp directory
+// of the process that booted the box, and TMPDIR differs between processes
+// (an operator's shell, a launchd or systemd service, a program embedding
+// dabs), so the temp directory of the process asking may not be the one that
+// holds another box's engine. A host that holds one of engineDirs, or lies
+// inside one, reaches it.
+func ReachesEngineDirs(host string, engineDirs ...string) bool {
 	h := realPath(host)
+	for _, d := range engineDirs {
+		if d == "" {
+			continue
+		}
+		if e := realPath(d); within(h, e) || within(e, h) {
+			return true
+		}
+	}
 	roots := []string{realPath(os.TempDir()), realPath("/tmp")}
 	for _, root := range roots {
 		if within(h, root) {

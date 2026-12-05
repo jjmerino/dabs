@@ -8,7 +8,9 @@
 package engine
 
 import (
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -64,14 +66,24 @@ type Policy struct {
 // them for the box's life: an engine resumed later by a process with another
 // environment reaches the same addresses by the same route. They are pointers
 // so that a config written before they were recorded reads them as nil.
+//
+// Modules maps each module hop's path to the SHA-256 of the file Start saw.
+// The engine imports a module from its host path, which a recipe may also
+// mount into the box writable (the bundled confined-claude recipe mounts the
+// checkout that holds its broker module). Resume refuses to start an engine
+// whose module file no longer matches, so code a box wrote into the module is
+// not imported into the engine, beside the credentials, when the engine
+// restarts. The engine itself ignores the field. Nil in a config written
+// before it was recorded.
 type engineConfig struct {
-	Socket     string      `json:"socket"`
-	CADir      string      `json:"caDir"`
-	Allow      []string    `json:"allow,omitempty"`
-	Deny       []string    `json:"deny,omitempty"`
-	Chain      []HopConfig `json:"chain"`
-	AllowLocal *string     `json:"allowLocal"`
-	Upstream   *string     `json:"upstream"`
+	Socket     string            `json:"socket"`
+	CADir      string            `json:"caDir"`
+	Allow      []string          `json:"allow,omitempty"`
+	Deny       []string          `json:"deny,omitempty"`
+	Chain      []HopConfig       `json:"chain"`
+	AllowLocal *string           `json:"allowLocal"`
+	Upstream   *string           `json:"upstream"`
+	Modules    map[string]string `json:"modules"`
 }
 
 // The environment variables the engine's egress depends on beyond its config
@@ -106,10 +118,14 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 		return nil, err
 	}
 	allowLocal, upstream := os.Getenv(allowLocalEnv), os.Getenv(upstreamEnv)
+	sums, err := moduleSums(chain)
+	if err != nil {
+		return nil, err
+	}
 	cfg, err := json.Marshal(engineConfig{
 		Socket: filepath.Join(dir, socketName), CADir: filepath.Join(dir, "ca"),
 		Allow: policy.Allow, Deny: policy.Deny, Chain: chain,
-		AllowLocal: &allowLocal, Upstream: &upstream,
+		AllowLocal: &allowLocal, Upstream: &upstream, Modules: sums,
 	})
 	if err != nil {
 		return nil, err
@@ -145,10 +161,17 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 // DABS_UPSTREAM_PROXY set to what Start recorded in the config, so the
 // environment of whoever resumes the engine cannot give it local addresses or
 // another route, and the proxy variables Start's run removed are removed again.
+//
+// An engine whose module hop files differ from what Start recorded is not
+// started: the box stays without egress rather than run module code written
+// after it booted, possibly from inside the box.
 func Resume(dir string) (*Engine, error) {
 	cfg, ok := readPinned(dir)
 	if !ok {
 		return nil, fmt.Errorf("proxy engine: %s holds no engine to resume", dir)
+	}
+	if err := checkModules(cfg); err != nil {
+		return nil, err
 	}
 	// The socket file of an engine that died stays behind. Removing it first
 	// makes the wait in launch see the new engine's socket, not the old file.
@@ -184,10 +207,60 @@ func readPinned(dir string) (engineConfig, bool) {
 		return engineConfig{}, false
 	}
 	var cfg engineConfig
-	if err := json.Unmarshal(b, &cfg); err != nil || cfg.AllowLocal == nil || cfg.Upstream == nil {
+	if err := json.Unmarshal(b, &cfg); err != nil || cfg.AllowLocal == nil || cfg.Upstream == nil || cfg.Modules == nil {
 		return engineConfig{}, false
 	}
 	return cfg, true
+}
+
+// moduleSums returns the SHA-256 of each module hop's file in chain, by path.
+// The map is never nil, so a chain with no module hops still records that.
+func moduleSums(chain []HopConfig) (map[string]string, error) {
+	sums := map[string]string{}
+	for _, h := range chain {
+		if h.Module == "" {
+			continue
+		}
+		sum, err := fileSum(h.Module)
+		if err != nil {
+			return nil, fmt.Errorf("proxy engine: module %s: %w", h.Module, err)
+		}
+		sums[h.Module] = sum
+	}
+	return sums, nil
+}
+
+// checkModules returns an error when a module hop's file is gone or differs
+// from the sum Start recorded for it. It checks the module file each hop
+// names, not the files that module imports in turn.
+func checkModules(cfg engineConfig) error {
+	for _, h := range cfg.Chain {
+		if h.Module == "" {
+			continue
+		}
+		want, ok := cfg.Modules[h.Module]
+		if !ok {
+			return fmt.Errorf("proxy engine: module %s was not recorded at boot, so the engine is not restarted", h.Module)
+		}
+		got, err := fileSum(h.Module)
+		if err != nil {
+			return fmt.Errorf("proxy engine: module %s: %w", h.Module, err)
+		}
+		if got != want {
+			return fmt.Errorf("proxy engine: module %s changed since the box booted, so the engine is not restarted", h.Module)
+		}
+	}
+	return nil
+}
+
+// fileSum returns the hex SHA-256 of the file at path.
+func fileSum(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // pinEnv returns environ with DABS_EGRESS_ALLOW_LOCAL and DABS_UPSTREAM_PROXY

@@ -150,14 +150,47 @@ func reapRelay(pid int) {
 // that started neither. The relay goes first: it restarts an engine that stops
 // answering, so stopping the engine while the relay lives could have the relay
 // start another one.
+//
+// The node forgets its relay once the relay is stopped. A node can outlive its
+// box (a teardown keeps a node whose held or volume space holds files), and a
+// node that still named a relay would have Mend start one for a box that is
+// gone. The relay lock keeps a Mend that is running now from starting a relay
+// between the stop and the record.
 func (r Real) reapSidecars(instance string) {
-	// A box with no door has no relay, and asking to stop one that never existed
-	// is not a no-op worth making: the pid is the whole handle, so no pid is no
-	// call.
-	if pid := r.boxRelay(instance); pid != 0 {
-		r.unrelay(pid)
-	}
+	r.reapRelayOf(instance)
 	proxy.Reap(r.boxProxy(instance))
+}
+
+// reapRelayOf stops the relay of the box named by instance and clears it from
+// the box's node.
+func (r Real) reapRelayOf(instance string) {
+	nodes, err := r.listNodes()
+	if err != nil {
+		return
+	}
+	for _, n := range nodes {
+		if n.Kind != KindBox || n.Instance != instance {
+			continue
+		}
+		// A box with no door has no relay, and asking to stop one that never
+		// existed is not a no-op worth making: the pid is the whole handle, so
+		// no pid is no call.
+		if n.RelayPID == 0 {
+			return
+		}
+		if unlock, lerr := r.lockRelay(n.ID); lerr == nil {
+			defer unlock()
+			if cur, rerr := r.readNode(n.ID); rerr == nil {
+				n = cur // a Mend before this may have started another relay
+			}
+		}
+		if n.RelayPID != 0 {
+			r.unrelay(n.RelayPID)
+		}
+		n.RelayPID, n.Relay = 0, nil
+		_ = r.rewriteNode(n)
+		return
+	}
 }
 
 // boxRelay returns the door relay's pid as recorded on the box node named by

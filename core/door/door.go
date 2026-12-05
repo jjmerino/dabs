@@ -39,6 +39,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -77,6 +78,12 @@ const (
 // by name, and a refusal is an answer that only a live relay can give.
 func Ping(doorPath string, wait time.Duration) error {
 	conn, err := net.DialTimeout("unix", doorPath, wait)
+	if errors.Is(err, syscall.EAGAIN) {
+		// On Linux a unix socket whose accept queue is full refuses a dial
+		// with EAGAIN. Only a live listener has a queue to fill, so a relay
+		// too busy to accept this crossing is still a relay that answers.
+		return nil
+	}
 	if err != nil {
 		return err
 	}

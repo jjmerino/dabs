@@ -162,3 +162,32 @@ func TestRemovingAMendedBoxReapsTheRelayThatRunsNow(t *testing.T) {
 		t.Errorf("reaped = %v, want the restarted relay (4002) last", fd.reaped)
 	}
 }
+
+// CONTRACT: a box node that outlives its box (a teardown keeps a node whose
+// volume space holds files) no longer names a relay, so Mend does not start a
+// relay for a box that is gone.
+func TestMendLeavesTheNodeOfARemovedBoxAlone(t *testing.T) {
+	r, fd, down := bootPublishingBox(t)
+	vol := "/home/t/.dabs/nodes/mybox/volume"
+	fd.dirs[vol] = []string{"keep.txt"}
+	fd.files[vol+"/keep.txt"] = []byte("kept")
+	captureStdout(t, func() {
+		if err := r.Rm(params.Rm{Node: "mybox", Yes: true}); err != nil {
+			t.Fatalf("Rm: %v", err)
+		}
+	})
+	if _, ok := fd.files["/home/t/.dabs/nodes/mybox/dabs-node.json"]; !ok {
+		t.Fatal("the node was removed; this test needs a node that outlives its box")
+	}
+	if n := boxRecord(t, fd); n.RelayPID != 0 || n.Relay != nil {
+		t.Errorf("node after its box was removed = relay pid %d, relay %+v; want neither", n.RelayPID, n.Relay)
+	}
+	*down = errors.New("connection refused")
+	restarted, err := r.Mend("img-inst")
+	if err != nil || restarted {
+		t.Fatalf("Mend = %v, %v; want nothing done for a box that is gone", restarted, err)
+	}
+	if len(fd.relays) != 1 {
+		t.Errorf("relays started = %d, want only the first", len(fd.relays))
+	}
+}

@@ -57,13 +57,29 @@ type Policy struct {
 }
 
 // engineConfig is the JSON the engine reads on boot.
+//
+// AllowLocal and Upstream are what DABS_EGRESS_ALLOW_LOCAL and
+// DABS_UPSTREAM_PROXY held when Start ran. The engine reads each from its
+// config before its environment, so writing them here, empty included, fixes
+// them for the box's life: an engine resumed later by a process with another
+// environment reaches the same addresses by the same route. They are pointers
+// so that a config written before they were recorded reads them as nil.
 type engineConfig struct {
-	Socket string      `json:"socket"`
-	CADir  string      `json:"caDir"`
-	Allow  []string    `json:"allow,omitempty"`
-	Deny   []string    `json:"deny,omitempty"`
-	Chain  []HopConfig `json:"chain"`
+	Socket     string      `json:"socket"`
+	CADir      string      `json:"caDir"`
+	Allow      []string    `json:"allow,omitempty"`
+	Deny       []string    `json:"deny,omitempty"`
+	Chain      []HopConfig `json:"chain"`
+	AllowLocal *string     `json:"allowLocal"`
+	Upstream   *string     `json:"upstream"`
 }
+
+// The environment variables the engine's egress depends on beyond its config
+// (see engineConfig).
+const (
+	allowLocalEnv = "DABS_EGRESS_ALLOW_LOCAL"
+	upstreamEnv   = "DABS_UPSTREAM_PROXY"
+)
 
 // Engine is a running proxy engine: its box-facing socket, the CA cert the box
 // must trust, the working dir (temp files to reap), the process group id, and a
@@ -89,7 +105,12 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 	if err := os.WriteFile(filepath.Join(dir, programName), engineTS, 0o600); err != nil {
 		return nil, err
 	}
-	cfg, err := json.Marshal(engineConfig{Socket: filepath.Join(dir, socketName), CADir: filepath.Join(dir, "ca"), Allow: policy.Allow, Deny: policy.Deny, Chain: chain})
+	allowLocal, upstream := os.Getenv(allowLocalEnv), os.Getenv(upstreamEnv)
+	cfg, err := json.Marshal(engineConfig{
+		Socket: filepath.Join(dir, socketName), CADir: filepath.Join(dir, "ca"),
+		Allow: policy.Allow, Deny: policy.Deny, Chain: chain,
+		AllowLocal: &allowLocal, Upstream: &upstream,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +127,7 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 		return nil, err
 	}
 	defer logFile.Close()
-	e, err := launch(dir, logFile)
+	e, err := launch(dir, logFile, os.Environ())
 	if err != nil {
 		return nil, err
 	}
@@ -119,8 +140,14 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 // the CA before trusts the restarted engine too. The log is appended to, so
 // what the previous engine wrote before it stopped is kept. A keeper calls it
 // when the engine of a live box has stopped answering.
+//
+// The environment is the caller's with DABS_EGRESS_ALLOW_LOCAL and
+// DABS_UPSTREAM_PROXY set to what Start recorded in the config, so the
+// environment of whoever resumes the engine cannot give it local addresses or
+// another route, and the proxy variables Start's run removed are removed again.
 func Resume(dir string) (*Engine, error) {
-	if !Resumable(dir) {
+	cfg, ok := readPinned(dir)
+	if !ok {
 		return nil, fmt.Errorf("proxy engine: %s holds no engine to resume", dir)
 	}
 	// The socket file of an engine that died stays behind. Removing it first
@@ -133,30 +160,65 @@ func Resume(dir string) (*Engine, error) {
 		return nil, err
 	}
 	defer logFile.Close()
-	return launch(dir, logFile)
+	return launch(dir, logFile, pinEnv(os.Environ(), *cfg.AllowLocal, *cfg.Upstream))
 }
 
-// Resumable reports whether dir holds an engine that Start set up, that is its
-// program and its config. Only such a directory can be resumed.
+// Resumable reports whether dir holds an engine that Start set up: its
+// program, and a config that records the egress settings Start read from its
+// environment. Only such a directory can be resumed. An engine whose config
+// predates that record would take them from whoever resumed it, so it is not
+// resumed.
 func Resumable(dir string) bool {
-	for _, name := range []string{programName, configName} {
-		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
-			return false
+	_, ok := readPinned(dir)
+	return ok
+}
+
+// readPinned returns dir's config when dir holds the engine program and a
+// config with AllowLocal and Upstream recorded.
+func readPinned(dir string) (engineConfig, bool) {
+	if _, err := os.Stat(filepath.Join(dir, programName)); err != nil {
+		return engineConfig{}, false
+	}
+	b, err := os.ReadFile(filepath.Join(dir, configName))
+	if err != nil {
+		return engineConfig{}, false
+	}
+	var cfg engineConfig
+	if err := json.Unmarshal(b, &cfg); err != nil || cfg.AllowLocal == nil || cfg.Upstream == nil {
+		return engineConfig{}, false
+	}
+	return cfg, true
+}
+
+// pinEnv returns environ with DABS_EGRESS_ALLOW_LOCAL and DABS_UPSTREAM_PROXY
+// set to the recorded values; an empty value leaves the variable out.
+func pinEnv(environ []string, allowLocal, upstream string) []string {
+	out := make([]string, 0, len(environ)+2)
+	for _, kv := range environ {
+		k, _, _ := strings.Cut(kv, "=")
+		if k != allowLocalEnv && k != upstreamEnv {
+			out = append(out, kv)
 		}
 	}
-	return true
+	if allowLocal != "" {
+		out = append(out, allowLocalEnv+"="+allowLocal)
+	}
+	if upstream != "" {
+		out = append(out, upstreamEnv+"="+upstream)
+	}
+	return out
 }
 
-// launch runs the engine laid out in dir under bun, logging to logFile, and
-// waits for its socket to come up. The engine leads its own session, so
+// launch runs the engine laid out in dir under bun with environ, less what
+// engineEnv removes, logging to logFile, and waits for its socket to come up. The engine leads its own session, so
 // killing its process group ends it and anything it started. Its pid is
 // written to PIDFile, so a process that did not start it can stop it.
-func launch(dir string, logFile *os.File) (*Engine, error) {
+func launch(dir string, logFile *os.File, environ []string) (*Engine, error) {
 	socket := filepath.Join(dir, socketName)
 	caDir := filepath.Join(dir, "ca")
 	logPath := filepath.Join(dir, logFileName)
 	cmd := exec.Command("bun", filepath.Join(dir, programName), filepath.Join(dir, configName))
-	cmd.Env = engineEnv(os.Environ())
+	cmd.Env = engineEnv(environ)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

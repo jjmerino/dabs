@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -160,6 +161,19 @@ func (k *Keeper) Check() bool {
 	if !Resumable(k.dir) {
 		return false
 	}
+	// Only one keeper restarts the engine in a directory at a time. A second
+	// keeper of the same engine (a relay that has not yet exited beside the one
+	// that replaced it) waits here, then finds the engine the first one started
+	// answering, instead of killing it and removing its socket.
+	unlock, lerr := lockDir(k.dir)
+	if lerr != nil {
+		k.say("egress: lock the engine directory: %v", lerr)
+		return false
+	}
+	defer unlock()
+	if err = probe(filepath.Join(k.dir, socketName), k.Wait); err == nil {
+		return false
+	}
 	reason := fmt.Sprintf("the engine did not accept a connection: %v", err)
 	k.say("egress: %s — restarting it", reason)
 	// An engine whose process is alive but whose socket refuses is of no use
@@ -229,10 +243,35 @@ func Probe(dir string, wait time.Duration) error { return probe(SocketPath(dir),
 // probe dials the engine's socket and hangs up. A listening socket accepts the
 // dial even before the engine reads from it, so this asks only whether a
 // process holds the socket open, which is what a dead engine fails.
+//
+// A dial refused with EAGAIN counts as an answer: on Linux that is how a unix
+// socket whose accept queue is full refuses, and only a live listener has a
+// queue. Treating it as a dead engine would kill a busy engine and every
+// connection it was serving.
 func probe(socket string, wait time.Duration) error {
 	c, err := net.DialTimeout("unix", socket, wait)
+	if errors.Is(err, syscall.EAGAIN) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	return c.Close()
+}
+
+// lockName is the file a keeper locks while it restarts the engine beside it.
+const lockName = "engine.lock"
+
+// lockDir takes an exclusive lock on dir's lockName, waiting for it, and
+// returns what releases it.
+func lockDir(dir string) (func(), error) {
+	f, err := os.OpenFile(filepath.Join(dir, lockName), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() { _ = f.Close() }, nil
 }

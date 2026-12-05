@@ -120,3 +120,15 @@ func TestKeeperStartsNothingForAReapedBox(t *testing.T) {
 		t.Fatal("the keeper started an engine for a directory that was reaped")
 	}
 }
+
+// CONTRACT: the pause between restarts in a row doubles from First and never
+// passes AtMost, however long the run of restarts.
+func TestKeeperPauseIsBounded(t *testing.T) {
+	k := NewKeeper(t.TempDir(), t.Logf)
+	for streak, want := range map[int]time.Duration{1: time.Second, 2: 2 * time.Second, 6: 32 * time.Second, 7: time.Minute, 1000: time.Minute} {
+		k.streak = streak
+		if got := k.computePause(); got != want {
+			t.Errorf("pause after %d restarts = %s, want %s", streak, got, want)
+		}
+	}
+}

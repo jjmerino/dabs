@@ -1,9 +1,13 @@
 package actions
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/jjmerino/dabs/core/door"
@@ -170,6 +174,26 @@ func (r Real) mendRelay(n Node) (bool, error) {
 			return false, fmt.Errorf("box %s: the configuration of its relay was not recorded, so it cannot be started again", n.ID)
 		}
 	}
+	// Two keepers of one dabs home (two `dabs services keep`, or one beside a
+	// program that calls Keep) would otherwise both find the door silent and
+	// both start a relay: one of the two loses the door's claim and exits, yet
+	// its starter sees the door answer and records the dead pid, leaving the
+	// live relay on no node. Holding the box's lock from the probe to the
+	// record, and reading the node again under it, has the second keeper find
+	// the first one's relay answering. reapSidecars takes the same lock.
+	unlock, err := r.lockRelay(n.ID)
+	if err != nil {
+		return false, fmt.Errorf("box %s: %w", n.ID, err)
+	}
+	defer unlock()
+	cur, err := r.readNode(n.ID)
+	if err != nil || cur.RelayPID == 0 {
+		return false, nil // removed, or reaped, while this waited for the lock
+	}
+	n = cur
+	if n.Relay != nil {
+		rel = n.Relay
+	}
 	probeErr := r.askDoor(rel.Door)
 	now := time.Now()
 	if probeErr == nil {
@@ -193,7 +217,7 @@ func (r Real) mendRelay(n Node) (bool, error) {
 	pid, startErr := r.relay(rel.Door, rel.Dir, logPath, rel.Egress, rel.toCarries())
 	// The box may have been removed while the relay was starting. A relay
 	// started for a node that is gone would be one nothing reaps.
-	cur, err := r.readNode(n.ID)
+	cur, err = r.readNode(n.ID)
 	if err != nil {
 		if startErr == nil {
 			r.unrelay(pid)
@@ -258,6 +282,46 @@ func (r Real) rewriteNode(n Node) error {
 		return fmt.Errorf("box %s: its node is gone: %w", n.ID, err)
 	}
 	return r.writeNode(n)
+}
+
+// relayLockName is the file in a box node's directory that Mend and
+// reapSidecars lock while they stop or start the box's relay. The node
+// directory is the host's: no recipe mounts it into a box, so a box cannot hold
+// the lock.
+const relayLockName = "relay.lock"
+
+// relayLockWait bounds how long lockRelay waits: longer than one relay start
+// (doorReady), so a keeper waits out another keeper's restart, and short
+// enough that a box whose lock is stuck costs a pass one box, not the pass.
+const relayLockWait = doorReady + 5*time.Second
+
+// lockRelay takes the lock on the relay of the box node id and returns what
+// releases it. A node whose directory is not on this host's disk has no relay
+// here to race over, so it gets a lock that does nothing.
+func (r Real) lockRelay(id string) (func(), error) {
+	dir, err := r.resolveNodeDir(id)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, relayLockName), os.O_CREATE|os.O_RDWR, 0o600)
+	if errors.Is(err, fs.ErrNotExist) {
+		return func() {}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock the relay: %w", err)
+	}
+	deadline := time.Now().Add(relayLockWait)
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = f.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) || time.Now().After(deadline) {
+			_ = f.Close()
+			return nil, fmt.Errorf("lock the relay: %w", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // pingDoor is the default door probe.

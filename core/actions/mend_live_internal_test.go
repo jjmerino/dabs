@@ -238,3 +238,81 @@ func waitRefused(t *testing.T, path string) {
 	}
 	t.Fatalf("the door %s still answers", path)
 }
+
+// Two keepers of one dabs home find the same relay dead at once. Exactly one
+// starts a relay, and the pid the node records is the relay that answers, so
+// the relay that runs is the one a teardown reaps.
+func TestTwoKeepersAtOnceStartOneRelayAndRecordIt(t *testing.T) {
+	home, err := os.MkdirTemp("/tmp", "dabskeep2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	t.Setenv("HOME", home)
+	t.Setenv(relayChildEnv, "1")
+	r := New(map[string]sandbox.Driver{}, nil, fstest.MapFS{}, data.OS{}).WithRelayExecutable(os.Args[0])
+
+	const id, instance = "twobox", "twobox-inst"
+	doorPath, err := r.resolveDoorPath(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath, err := r.resolveDoorLog(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(doorPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pid, err := r.relay(doorPath, "", logPath, "", nil)
+	if err != nil {
+		t.Fatalf("start relay: %v", err)
+	}
+	if err := r.writeNode(Node{
+		ID: id, Kind: KindBox, Instance: instance, Created: stampNow(),
+		RelayPID: pid, Relay: newNodeRelay(doorPath, "", "", nil),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.reapSidecars(instance) })
+	killGroup(t, pid)
+	waitRefused(t, doorPath)
+
+	type result struct {
+		restarted bool
+		err       error
+	}
+	results := make(chan result, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			restarted, err := r.Mend(instance)
+			results <- result{restarted, err}
+		}()
+	}
+	starts := 0
+	for i := 0; i < 2; i++ {
+		res := <-results
+		if res.err != nil {
+			t.Errorf("Mend: %v", res.err)
+		}
+		if res.restarted {
+			starts++
+		}
+	}
+	if starts != 1 {
+		t.Errorf("relays started = %d, want 1", starts)
+	}
+	n, err := r.readNode(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.RelayPID == 0 || syscall.Kill(n.RelayPID, 0) != nil {
+		t.Fatalf("the node records relay pid %d, which is not running", n.RelayPID)
+	}
+	if n.Relay == nil || n.Relay.Restarts != 1 {
+		t.Errorf("node relay record = %+v, want 1 restart", n.Relay)
+	}
+	// The recorded relay is the one that answers: stopping it silences the door.
+	killGroup(t, n.RelayPID)
+	waitRefused(t, doorPath)
+}

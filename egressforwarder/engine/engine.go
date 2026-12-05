@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,18 +87,115 @@ type engineConfig struct {
 }
 
 // bootName is the file in an engine's directory that records how Start ran
-// the engine: the bun binary and the whole environment. Resume runs the
-// engine with exactly these, so a restart made by another process (a relay
-// that `dabs services keep` started) does not hand the engine that process's
-// environment, such as other proxy variables, NODE_TLS_REJECT_UNAUTHORIZED,
-// NODE_EXTRA_CA_CERTS or DABS_CONNECT_LOG, or another bun. The file is mode
-// 0600 in the 0700 engine directory, which no box mounts.
+// the engine: the bun binary and the boot values of the variables named in
+// bootEnvNames. Resume runs the engine with those, so a restart made by
+// another process (a relay that `dabs services keep` started) does not hand
+// the engine that process's proxy, TLS, log or home settings, or another bun.
+// The file is mode 0600 in the 0700 engine directory.
+//
+// It holds no other variable. dabs boots from the operator's shell, whose
+// environment commonly carries tokens (GH_TOKEN, cloud access tokens, API
+// keys); writing it to disk would keep them there for the box's life. Every
+// variable not named here comes from the resuming process's environment, as
+// it did before the boot was recorded.
 const bootName = "engine.boot.json"
 
 // bootRecord is the content of bootName.
+//
+// Env holds the boot value of each variable in bootEnvNames that was set; a
+// name it lacks was unset at boot and is removed on resume. Redacted holds,
+// for a proxy variable whose boot value carried a user name or password, that
+// value with the credentials removed: the value itself is not recorded, and a
+// resume keeps the resuming process's value only when it names the same
+// proxy, and leaves the variable unset otherwise.
 type bootRecord struct {
-	Bun string   `json:"bun"`
-	Env []string `json:"env"`
+	Bun      string            `json:"bun"`
+	Env      map[string]string `json:"env"`
+	Redacted map[string]string `json:"redacted,omitempty"`
+}
+
+// bootEnvNames are the variables, beyond the two the config pins, that change
+// how the engine and bun reach the network, trust TLS, log, or find their
+// files. None of them is a credential, except that a proxy URL may carry one
+// (see bootRecord.Redacted).
+var bootEnvNames = []string{
+	"HOME", "PATH", "TMPDIR",
+	"DABS_CONNECT_LOG",
+	"NODE_TLS_REJECT_UNAUTHORIZED", "NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY",
+	"SSL_CERT_FILE", "SSL_CERT_DIR",
+	"BUN_CONFIG_VERBOSE_FETCH",
+	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+}
+
+// isBootEnvName reports whether k is one of bootEnvNames.
+func isBootEnvName(k string) bool {
+	for _, n := range bootEnvNames {
+		if n == k {
+			return true
+		}
+	}
+	return false
+}
+
+// newBootRecord returns the record of the bun at bun and of the variables of
+// environ named in bootEnvNames.
+func newBootRecord(bun string, environ []string) bootRecord {
+	rec := bootRecord{Bun: bun, Env: map[string]string{}}
+	for _, kv := range environ {
+		k, v, _ := strings.Cut(kv, "=")
+		if !isBootEnvName(k) {
+			continue
+		}
+		if proxyEnv[k] {
+			if r, ok := redactProxy(v); ok {
+				if rec.Redacted == nil {
+					rec.Redacted = map[string]string{}
+				}
+				rec.Redacted[k] = r
+				continue
+			}
+		}
+		rec.Env[k] = v
+	}
+	return rec
+}
+
+// redactProxy returns v without its user name and password, and true, when v
+// is a URL that carries either.
+func redactProxy(v string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(v))
+	if err != nil || u.User == nil {
+		return "", false
+	}
+	u.User = nil
+	return u.String(), true
+}
+
+// environ returns the environment a resumed engine runs with: caller's, with
+// every variable in bootEnvNames set to its boot value, or removed when it was
+// unset at boot. A proxy variable recorded as redacted keeps caller's value
+// only when that names the same proxy.
+func (rec bootRecord) environ(caller []string) []string {
+	out := make([]string, 0, len(caller)+len(rec.Env))
+	for _, kv := range caller {
+		k, v, _ := strings.Cut(kv, "=")
+		if !isBootEnvName(k) {
+			out = append(out, kv)
+			continue
+		}
+		if want, ok := rec.Redacted[k]; ok {
+			if got, ok := redactProxy(v); ok && got == want {
+				out = append(out, kv)
+			}
+		}
+	}
+	for _, k := range bootEnvNames {
+		if v, ok := rec.Env[k]; ok {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
 }
 
 // The environment variables the engine's egress depends on beyond its config
@@ -140,7 +238,7 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("start proxy engine (bun must be on PATH): %w", err)
 	}
-	boot := bootRecord{Bun: bun, Env: os.Environ()}
+	boot := newBootRecord(bun, os.Environ())
 	allowLocal, upstream := os.Getenv(allowLocalEnv), os.Getenv(upstreamEnv)
 	chain, sources, err := snapshotModules(dir, chain)
 	if err != nil {
@@ -174,7 +272,7 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 		return nil, err
 	}
 	defer logFile.Close()
-	e, err := launch(dir, logFile, boot.Bun, boot.Env)
+	e, err := launch(dir, logFile, boot.Bun, os.Environ())
 	if err != nil {
 		return nil, err
 	}
@@ -189,9 +287,10 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 // it stopped is kept. A keeper calls it when the engine of a live box has
 // stopped answering.
 //
-// The engine runs under the bun binary and with the environment Start
-// recorded, not the caller's, with DABS_EGRESS_ALLOW_LOCAL and
-// DABS_UPSTREAM_PROXY set to the values in the config.
+// The engine runs under the bun binary Start recorded, with the caller's
+// environment except that the variables Start recorded (see bootName) take
+// their boot values, and DABS_EGRESS_ALLOW_LOCAL and DABS_UPSTREAM_PROXY the
+// values in the config.
 //
 // A module source file that changed since Start is noted in the log. The
 // restarted engine imports the copy Start made, not the source.
@@ -213,7 +312,7 @@ func Resume(dir string) (*Engine, error) {
 	for _, src := range changedSources(cfg) {
 		fmt.Fprintf(logFile, "proxy engine: module file %s changed since the box booted; the restarted engine runs the copy made at boot\n", src)
 	}
-	return launch(dir, logFile, boot.Bun, pinEnv(boot.Env, *cfg.AllowLocal, *cfg.Upstream))
+	return launch(dir, logFile, boot.Bun, pinEnv(boot.environ(os.Environ()), *cfg.AllowLocal, *cfg.Upstream))
 }
 
 // Resumable reports whether dir holds an engine that Start set up: its
@@ -252,7 +351,7 @@ func readPinned(dir string) (engineConfig, bootRecord, bool) {
 		return engineConfig{}, bootRecord{}, false
 	}
 	var boot bootRecord
-	if err := json.Unmarshal(b, &boot); err != nil || boot.Bun == "" || boot.Env == nil {
+	if err := json.Unmarshal(b, &boot); err != nil || !filepath.IsAbs(boot.Bun) || boot.Env == nil {
 		return engineConfig{}, bootRecord{}, false
 	}
 	return cfg, boot, true
@@ -301,12 +400,19 @@ func pinEnv(environ []string, allowLocal, upstream string) []string {
 // socket to come up. The engine leads its own session, so killing its process
 // group ends it and anything it started. Its pid is written to PIDFile, so a
 // process that did not start it can stop it.
+//
+// The engine runs in dir, not in the caller's working directory. bun reads
+// bunfig.toml (which can preload code) and .env files from its working
+// directory. The caller's may be a checkout that a recipe mounts into the box
+// writable, and a relay restarts the engine from the directory the relay was
+// started in. dir is the engine's own, and Start writes neither file there.
 func launch(dir string, logFile *os.File, bun string, environ []string) (*Engine, error) {
 	socket := filepath.Join(dir, socketName)
 	caDir := filepath.Join(dir, "ca")
 	logPath := filepath.Join(dir, logFileName)
 	cmd := exec.Command(bun, filepath.Join(dir, programName), filepath.Join(dir, configName))
 	cmd.Env = engineEnv(environ)
+	cmd.Dir = dir
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

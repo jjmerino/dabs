@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/jjmerino/dabs/core/recipe"
@@ -66,7 +67,7 @@ func Provision(drv sandbox.Driver, recipeName string, egress recipe.Egress, reci
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp("", "dabs-proxy-")
+	dir, err := os.MkdirTemp("", engineDirPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -187,4 +188,59 @@ func Reap(pid int, dir string) {
 		}
 		_ = os.RemoveAll(dir)
 	}
+}
+
+// engineDirPrefix names each box's engine directory in the host's temp
+// directory (see Provision).
+const engineDirPrefix = "dabs-proxy-"
+
+// ReachesEngineDirs reports whether the host directory host, mounted into a
+// box, would put an engine directory inside the box: host is the temp
+// directory that holds them (os.TempDir, or /tmp), a directory above it, or
+// one inside an engine directory. An engine directory holds the CA's private
+// key, the engine's config and boot record, and the copies of its module hops
+// that the engine imports on a restart; it is mode 0700, which does not stop a
+// box that runs as the host user, or as root over a bind mount. The recipe
+// lifecycle refuses such a mount for every box, whatever its egress, since a
+// box can reach another box's engine directory as well as its own.
+func ReachesEngineDirs(host string) bool {
+	h := realPath(host)
+	roots := []string{realPath(os.TempDir()), realPath("/tmp")}
+	for _, root := range roots {
+		if within(h, root) {
+			return true
+		}
+		if within(root, h) {
+			rel, err := filepath.Rel(root, h)
+			if err == nil {
+				first, _, _ := strings.Cut(rel, string(filepath.Separator))
+				if strings.HasPrefix(first, engineDirPrefix) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// realPath returns p, absolute, with its symlinks resolved as far as they
+// exist.
+func realPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	return abs
+}
+
+// within reports whether target is root or lies under it.
+func within(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }

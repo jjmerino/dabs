@@ -3523,3 +3523,29 @@ func TestRecipeUserReachesDriver(t *testing.T) {
 		t.Errorf("Up user = %q, want 1000:1000", got)
 	}
 }
+
+// CONTRACT: a mount that holds the host temp directory, where every box's
+// proxy engine keeps its CA key, config and module copies, is refused for any
+// box, and the box is never brought up.
+func TestRecipeMountOfTheEngineTempDirIsRefused(t *testing.T) {
+	for _, host := range []string{"/", "/tmp", os.TempDir()} {
+		y := `recipes:
+  m:
+    image: img
+    command: [run, it]
+    sources:
+      - mount: ` + host + `
+        path: /work
+`
+		fd := baseData()
+		fd.exists[host] = true
+		drv := &fakeDriver{built: map[string]bool{"img": true}}
+		err := newReal(y, fd, drv).Recipe(params.Recipe{Name: "m"})
+		if err == nil || !strings.Contains(err.Error(), "proxy engine") {
+			t.Errorf("mount %s: Recipe = %v, want a refusal naming the proxy engine", host, err)
+		}
+		if len(drv.ups) != 0 {
+			t.Errorf("mount %s: the box was brought up", host)
+		}
+	}
+}

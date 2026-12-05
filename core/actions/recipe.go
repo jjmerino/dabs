@@ -753,6 +753,15 @@ func (r Real) buildBox(drv sandbox.Driver, recipeName, boxID, tip string, rec re
 			mounts = append(mounts, sandbox.Mount{Host: rs.origin, Path: boxPath, RO: s.RO})
 		}
 	}
+	// Every box's proxy engine keeps its CA key, config and module copies in
+	// the host's temp directory. A mount that holds that directory, read-only
+	// or not, would let this box read them, or rewrite the code another box's
+	// engine imports when it restarts.
+	for _, m := range mounts {
+		if proxy.ReachesEngineDirs(m.Host) {
+			return "", fmt.Errorf("recipe %q: mount %s holds the temp directory where dabs keeps every box's proxy engine (CA key, config, module code); mount a narrower directory", recipeName, m.Host)
+		}
+	}
 	// A non-empty proxies chain makes the engine the box's only way out: start
 	// it, mount its CA, point the box's HTTP_PROXY at the in-box forwarder. The
 	// engine runs for the box's lifetime; its PID/dir are recorded on the box

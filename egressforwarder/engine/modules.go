@@ -80,7 +80,12 @@ func snapshotModules(dir string, chain []HopConfig) ([]HopConfig, map[string]str
 			if err != nil {
 				return nil, nil, fmt.Errorf("proxy engine: module %s: %w", h.Module, err)
 			}
-			queue = append(queue, deps...)
+			for _, d := range deps {
+				if err := linkCopy(root, d); err != nil {
+					return nil, nil, err
+				}
+				queue = append(queue, d.Real)
+			}
 		}
 		out[i].Module = filepath.Join(root, entry)
 	}
@@ -112,11 +117,50 @@ var (
 	importOpaque = regexp.MustCompile(`\b(?:import|require)\s*\(\s*[^"'\s)]`)
 )
 
+// importedFile is a file a module imports by a relative path. Real is the
+// file's path with every symlink resolved, which is where its copy is
+// written; Path is the path the import names, which differs from Real when a
+// symlink lies on the way.
+type importedFile struct {
+	Real string
+	Path string
+}
+
+// linkCopy makes the copy of f reachable in root at f.Path as well as at
+// f.Real, where snapshotModules writes it. The source reached the file
+// through a symlink, so the importing copy names it by f.Path; a symlink at
+// root+f.Path to root+f.Real stands in for it. bun resolves the symlink, so
+// the file's own relative imports resolve beside root+f.Real, as they did
+// beside f.Real in the source. Both ends are inside root.
+func linkCopy(root string, f importedFile) error {
+	if f.Path == f.Real {
+		return nil
+	}
+	at := filepath.Join(root, f.Path)
+	if _, err := os.Lstat(at); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(at), 0o700); err != nil {
+		return err
+	}
+	return os.Symlink(filepath.Join(root, f.Real), at)
+}
+
+// climbsAboveRoot reports whether the relative specifier s, read from a file
+// in dir, climbs with `..` above the filesystem root. In the source such an
+// import stops at /, but in the copy, nested under the engine directory, the
+// same `..` would climb out of the copy into the directories above it.
+func climbsAboveRoot(dir, s string) bool {
+	const anchor = "/copy-root"
+	return !strings.HasPrefix(filepath.Join(anchor, dir, s)+"/", anchor+"/")
+}
+
 // relativeImports returns the files that the module at path, with source b,
 // imports by a relative path, resolved as bun resolves them. It returns an
-// error for an import the copy cannot honour (see snapshotModules) and for a
-// relative import that names no file.
-func relativeImports(path string, b []byte) ([]string, error) {
+// error for an import the copy cannot honour (see snapshotModules), for a
+// relative import that climbs above the filesystem root, and for a relative
+// import that names no file.
+func relativeImports(path string, b []byte) ([]importedFile, error) {
 	code := stripComments(string(b))
 	var specs []string
 	for _, m := range importFrom.FindAllStringSubmatch(code, -1) {
@@ -136,7 +180,7 @@ func relativeImports(path string, b []byte) ([]string, error) {
 	if m := importOpaque.FindString(code); m != "" {
 		return nil, fmt.Errorf("%s imports a path computed at run time (%q); the engine copies a module's imports at boot and cannot copy that one", path, strings.TrimSpace(m))
 	}
-	var files []string
+	var files []importedFile
 	seen := map[string]bool{}
 	for _, s := range specs {
 		if seen[s] {
@@ -147,6 +191,9 @@ func relativeImports(path string, b []byte) ([]string, error) {
 		case isBuiltin(s):
 			continue
 		case strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || s == "." || s == "..":
+			if climbsAboveRoot(filepath.Dir(path), s) {
+				return nil, fmt.Errorf("%s imports %q, which climbs above the filesystem root; the copy of it would resolve outside the engine's copy", path, s)
+			}
 			f, err := resolveFile(filepath.Join(filepath.Dir(path), s))
 			if err != nil {
 				return nil, fmt.Errorf("%s imports %q: %w", path, s, err)
@@ -158,14 +205,14 @@ func relativeImports(path string, b []byte) ([]string, error) {
 			return nil, fmt.Errorf("%s imports the package %q; the engine copies a module's own files at boot and cannot copy packages, so vendor it beside the module and import it by a relative path", path, s)
 		}
 	}
-	sort.Strings(files)
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	return files, nil
 }
 
 // resolveFile finds the file bun loads for the path p of a relative import:
 // p itself, p with a script extension, a .ts file for a .js name, or an index
-// file in the directory p. It returns the file's real path.
-func resolveFile(p string) (string, error) {
+// file in the directory p. It returns that file's path and its real path.
+func resolveFile(p string) (importedFile, error) {
 	exts := []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"}
 	cands := []string{p}
 	for _, e := range exts {
@@ -181,14 +228,22 @@ func resolveFile(p string) (string, error) {
 	}
 	for _, c := range cands {
 		if st, err := os.Stat(c); err == nil && st.Mode().IsRegular() {
-			real, err := filepath.EvalSymlinks(c)
+			at, err := filepath.Abs(c)
 			if err != nil {
-				return "", err
+				return importedFile{}, err
 			}
-			return filepath.Abs(real)
+			real, err := filepath.EvalSymlinks(at)
+			if err != nil {
+				return importedFile{}, err
+			}
+			real, err = filepath.Abs(real)
+			if err != nil {
+				return importedFile{}, err
+			}
+			return importedFile{Real: real, Path: at}, nil
 		}
 	}
-	return "", fmt.Errorf("no file at %s", p)
+	return importedFile{}, fmt.Errorf("no file at %s", p)
 }
 
 // nodeBuiltins are the module names Node and bun load without node_modules.
@@ -201,15 +256,19 @@ var nodeBuiltins = map[string]bool{
 	"repl": true, "stream": true, "string_decoder": true, "sys": true, "timers": true, "tls": true,
 	"trace_events": true, "tty": true, "url": true, "util": true, "v8": true, "vm": true,
 	"wasi": true, "worker_threads": true, "zlib": true, "bun": true,
+	"assert/strict": true, "dns/promises": true, "fs/promises": true, "inspector/promises": true,
+	"path/posix": true, "path/win32": true, "readline/promises": true, "stream/consumers": true,
+	"stream/promises": true, "stream/web": true, "timers/promises": true, "util/types": true,
 }
 
-// isBuiltin reports whether the specifier s names a runtime builtin.
+// isBuiltin reports whether the specifier s names a runtime builtin. Only
+// the exact names Node defines count: "path/x" is not one, and bun would look
+// for a package "path" in node_modules for it.
 func isBuiltin(s string) bool {
 	if strings.HasPrefix(s, "node:") || strings.HasPrefix(s, "bun:") {
 		return true
 	}
-	first, _, _ := strings.Cut(s, "/")
-	return nodeBuiltins[first]
+	return nodeBuiltins[s]
 }
 
 // stripComments returns src with its // and /* */ comments replaced by

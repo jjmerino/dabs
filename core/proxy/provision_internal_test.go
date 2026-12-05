@@ -45,3 +45,26 @@ func TestBuildChainAbsolutizesRelativeModule(t *testing.T) {
 		t.Errorf("module basename = %q, want hook.ts", filepath.Base(chain[0].Module))
 	}
 }
+
+// CONTRACT: a mount source reaches the engine directories when it is the
+// temp directory that holds them, a directory above it, or one inside an
+// engine directory; a directory beside them in the temp directory, or
+// elsewhere, does not.
+func TestReachesEngineDirs(t *testing.T) {
+	tmp := os.TempDir()
+	for host, want := range map[string]bool{
+		"/":                                     true,
+		"/tmp":                                  true,
+		tmp:                                     true,
+		filepath.Dir(tmp):                       true,
+		filepath.Join(tmp, "dabs-proxy-123"):    true,
+		filepath.Join(tmp, "dabs-proxy-1", "m"): true,
+		filepath.Join(tmp, "other"):             false,
+		filepath.Join(tmp, "other", "dabs-proxy-1"): false,
+		"/home/someone/project":                     false,
+	} {
+		if got := ReachesEngineDirs(host); got != want {
+			t.Errorf("ReachesEngineDirs(%s) = %v, want %v", host, got, want)
+		}
+	}
+}

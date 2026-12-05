@@ -90,7 +90,9 @@ func TestKeeperRestartsADeadEngineWithItsCA(t *testing.T) {
 func TestKeeperPacesRestartsInARow(t *testing.T) {
 	dir := startRealEngine(t)
 	k := NewKeeper(dir, t.Logf)
-	k.First = 300 * time.Millisecond
+	// Long enough that the restart (a bun boot) and the second kill fit
+	// inside it on a loaded host.
+	k.First = 3 * time.Second
 	killEngine(t, dir)
 	if !k.Check() {
 		t.Fatal("the keeper did not restart a dead engine")

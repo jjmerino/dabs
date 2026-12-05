@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -67,23 +68,36 @@ type Policy struct {
 // environment reaches the same addresses by the same route. They are pointers
 // so that a config written before they were recorded reads them as nil.
 //
-// Modules maps each module hop's path to the SHA-256 of the file Start saw.
-// The engine imports a module from its host path, which a recipe may also
-// mount into the box writable (the bundled confined-claude recipe mounts the
-// checkout that holds its broker module). Resume refuses to start an engine
-// whose module file no longer matches, so code a box wrote into the module is
-// not imported into the engine, beside the credentials, when the engine
-// restarts. The engine itself ignores the field. Nil in a config written
-// before it was recorded.
+// Each module hop's Module names its copy under the engine directory's
+// modules folder (see snapshotModules), never the recipe's source.
+// ModuleSources maps every source file Start copied there to its SHA-256, so
+// a restart can log that a source changed since boot; the restart runs the
+// copy either way. The engine itself ignores the field. Nil in a config
+// written before modules were copied, which is not resumed.
 type engineConfig struct {
-	Socket     string            `json:"socket"`
-	CADir      string            `json:"caDir"`
-	Allow      []string          `json:"allow,omitempty"`
-	Deny       []string          `json:"deny,omitempty"`
-	Chain      []HopConfig       `json:"chain"`
-	AllowLocal *string           `json:"allowLocal"`
-	Upstream   *string           `json:"upstream"`
-	Modules    map[string]string `json:"modules"`
+	Socket        string            `json:"socket"`
+	CADir         string            `json:"caDir"`
+	Allow         []string          `json:"allow,omitempty"`
+	Deny          []string          `json:"deny,omitempty"`
+	Chain         []HopConfig       `json:"chain"`
+	AllowLocal    *string           `json:"allowLocal"`
+	Upstream      *string           `json:"upstream"`
+	ModuleSources map[string]string `json:"moduleSources"`
+}
+
+// bootName is the file in an engine's directory that records how Start ran
+// the engine: the bun binary and the whole environment. Resume runs the
+// engine with exactly these, so a restart made by another process (a relay
+// that `dabs services keep` started) does not hand the engine that process's
+// environment, such as other proxy variables, NODE_TLS_REJECT_UNAUTHORIZED,
+// NODE_EXTRA_CA_CERTS or DABS_CONNECT_LOG, or another bun. The file is mode
+// 0600 in the 0700 engine directory, which no box mounts.
+const bootName = "engine.boot.json"
+
+// bootRecord is the content of bootName.
+type bootRecord struct {
+	Bun string   `json:"bun"`
+	Env []string `json:"env"`
 }
 
 // The environment variables the engine's egress depends on beyond its config
@@ -106,10 +120,12 @@ type Engine struct {
 	cmd      *exec.Cmd
 }
 
-// Start materializes the embedded engine into dir, launches it under `bun`, and
-// waits for its socket to come up (the engine mints the CA before binding, so a
-// live socket means the CA cert exists too). The caller mounts CACert into the
-// box and points the box's HTTP_PROXY at the in-box forwarder.
+// Start materializes the embedded engine into dir, copies the chain's module
+// hops and the files they import into dir (see snapshotModules), launches the
+// engine under `bun`, and waits for its socket to come up (the engine mints
+// the CA before binding, so a live socket means the CA cert exists too). The
+// caller mounts CACert into the box and points the box's HTTP_PROXY at the
+// in-box forwarder.
 func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -117,20 +133,35 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 	if err := os.WriteFile(filepath.Join(dir, programName), engineTS, 0o600); err != nil {
 		return nil, err
 	}
+	bun, err := exec.LookPath("bun")
+	if err == nil {
+		bun, err = filepath.Abs(bun)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("start proxy engine (bun must be on PATH): %w", err)
+	}
+	boot := bootRecord{Bun: bun, Env: os.Environ()}
 	allowLocal, upstream := os.Getenv(allowLocalEnv), os.Getenv(upstreamEnv)
-	sums, err := moduleSums(chain)
+	chain, sources, err := snapshotModules(dir, chain)
 	if err != nil {
 		return nil, err
 	}
 	cfg, err := json.Marshal(engineConfig{
 		Socket: filepath.Join(dir, socketName), CADir: filepath.Join(dir, "ca"),
 		Allow: policy.Allow, Deny: policy.Deny, Chain: chain,
-		AllowLocal: &allowLocal, Upstream: &upstream, Modules: sums,
+		AllowLocal: &allowLocal, Upstream: &upstream, ModuleSources: sources,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, configName), cfg, 0o600); err != nil {
+		return nil, err
+	}
+	rec, err := json.Marshal(boot)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, bootName), rec, 0o600); err != nil {
 		return nil, err
 	}
 
@@ -143,7 +174,7 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 		return nil, err
 	}
 	defer logFile.Close()
-	e, err := launch(dir, logFile, os.Environ())
+	e, err := launch(dir, logFile, boot.Bun, boot.Env)
 	if err != nil {
 		return nil, err
 	}
@@ -152,26 +183,22 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 }
 
 // Resume starts the engine in dir again from the files Start left there: the
-// same engine.ts, the same config.json and the same CA, so a box that trusted
-// the CA before trusts the restarted engine too. The log is appended to, so
-// what the previous engine wrote before it stopped is kept. A keeper calls it
-// when the engine of a live box has stopped answering.
+// same engine.ts, the same config.json, the same copies of the module hops
+// and the same CA, so a box that trusted the CA before trusts the restarted
+// engine too. The log is appended to, so what the previous engine wrote before
+// it stopped is kept. A keeper calls it when the engine of a live box has
+// stopped answering.
 //
-// The environment is the caller's with DABS_EGRESS_ALLOW_LOCAL and
-// DABS_UPSTREAM_PROXY set to what Start recorded in the config, so the
-// environment of whoever resumes the engine cannot give it local addresses or
-// another route, and the proxy variables Start's run removed are removed again.
+// The engine runs under the bun binary and with the environment Start
+// recorded, not the caller's, with DABS_EGRESS_ALLOW_LOCAL and
+// DABS_UPSTREAM_PROXY set to the values in the config.
 //
-// An engine whose module hop files differ from what Start recorded is not
-// started: the box stays without egress rather than run module code written
-// after it booted, possibly from inside the box.
+// A module source file that changed since Start is noted in the log. The
+// restarted engine imports the copy Start made, not the source.
 func Resume(dir string) (*Engine, error) {
-	cfg, ok := readPinned(dir)
+	cfg, boot, ok := readPinned(dir)
 	if !ok {
 		return nil, fmt.Errorf("proxy engine: %s holds no engine to resume", dir)
-	}
-	if err := checkModules(cfg); err != nil {
-		return nil, err
 	}
 	// The socket file of an engine that died stays behind. Removing it first
 	// makes the wait in launch see the new engine's socket, not the old file.
@@ -183,84 +210,71 @@ func Resume(dir string) (*Engine, error) {
 		return nil, err
 	}
 	defer logFile.Close()
-	return launch(dir, logFile, pinEnv(os.Environ(), *cfg.AllowLocal, *cfg.Upstream))
+	for _, src := range changedSources(cfg) {
+		fmt.Fprintf(logFile, "proxy engine: module file %s changed since the box booted; the restarted engine runs the copy made at boot\n", src)
+	}
+	return launch(dir, logFile, boot.Bun, pinEnv(boot.Env, *cfg.AllowLocal, *cfg.Upstream))
 }
 
 // Resumable reports whether dir holds an engine that Start set up: its
-// program, and a config that records the egress settings Start read from its
-// environment. Only such a directory can be resumed. An engine whose config
-// predates that record would take them from whoever resumed it, so it is not
-// resumed.
+// program, a config that records the egress settings and module sources Start
+// read, module hops that point into dir's copy, and the boot record. Only
+// such a directory can be resumed. An engine set up before these were
+// recorded would take them from whoever resumed it, or import its modules
+// from their sources, so it is not resumed.
 func Resumable(dir string) bool {
-	_, ok := readPinned(dir)
+	_, _, ok := readPinned(dir)
 	return ok
 }
 
-// readPinned returns dir's config when dir holds the engine program and a
-// config with AllowLocal and Upstream recorded.
-func readPinned(dir string) (engineConfig, bool) {
+// readPinned returns dir's config and boot record when dir is resumable (see
+// Resumable).
+func readPinned(dir string) (engineConfig, bootRecord, bool) {
 	if _, err := os.Stat(filepath.Join(dir, programName)); err != nil {
-		return engineConfig{}, false
+		return engineConfig{}, bootRecord{}, false
 	}
 	b, err := os.ReadFile(filepath.Join(dir, configName))
 	if err != nil {
-		return engineConfig{}, false
+		return engineConfig{}, bootRecord{}, false
 	}
 	var cfg engineConfig
-	if err := json.Unmarshal(b, &cfg); err != nil || cfg.AllowLocal == nil || cfg.Upstream == nil || cfg.Modules == nil {
-		return engineConfig{}, false
+	if err := json.Unmarshal(b, &cfg); err != nil || cfg.AllowLocal == nil || cfg.Upstream == nil || cfg.ModuleSources == nil {
+		return engineConfig{}, bootRecord{}, false
 	}
-	return cfg, true
-}
-
-// moduleSums returns the SHA-256 of each module hop's file in chain, by path.
-// The map is never nil, so a chain with no module hops still records that.
-func moduleSums(chain []HopConfig) (map[string]string, error) {
-	sums := map[string]string{}
-	for _, h := range chain {
-		if h.Module == "" {
-			continue
-		}
-		sum, err := fileSum(h.Module)
-		if err != nil {
-			return nil, fmt.Errorf("proxy engine: module %s: %w", h.Module, err)
-		}
-		sums[h.Module] = sum
-	}
-	return sums, nil
-}
-
-// checkModules returns an error when a module hop's file is gone or differs
-// from the sum Start recorded for it. It checks the module file each hop
-// names, not the files that module imports in turn.
-func checkModules(cfg engineConfig) error {
+	copies := filepath.Join(dir, modulesDir) + string(filepath.Separator)
 	for _, h := range cfg.Chain {
-		if h.Module == "" {
-			continue
-		}
-		want, ok := cfg.Modules[h.Module]
-		if !ok {
-			return fmt.Errorf("proxy engine: module %s was not recorded at boot, so the engine is not restarted", h.Module)
-		}
-		got, err := fileSum(h.Module)
-		if err != nil {
-			return fmt.Errorf("proxy engine: module %s: %w", h.Module, err)
-		}
-		if got != want {
-			return fmt.Errorf("proxy engine: module %s changed since the box booted, so the engine is not restarted", h.Module)
+		if h.Module != "" && !strings.HasPrefix(h.Module, copies) {
+			return engineConfig{}, bootRecord{}, false
 		}
 	}
-	return nil
+	b, err = os.ReadFile(filepath.Join(dir, bootName))
+	if err != nil {
+		return engineConfig{}, bootRecord{}, false
+	}
+	var boot bootRecord
+	if err := json.Unmarshal(b, &boot); err != nil || boot.Bun == "" || boot.Env == nil {
+		return engineConfig{}, bootRecord{}, false
+	}
+	return cfg, boot, true
 }
 
-// fileSum returns the hex SHA-256 of the file at path.
-func fileSum(path string) (string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
+// changedSources returns, sorted, the module source files whose content
+// differs from what Start copied, or that are gone.
+func changedSources(cfg engineConfig) []string {
+	var out []string
+	for src, want := range cfg.ModuleSources {
+		if b, err := os.ReadFile(src); err != nil || sumBytes(b) != want {
+			out = append(out, src)
+		}
 	}
+	sort.Strings(out)
+	return out
+}
+
+// sumBytes returns the hex SHA-256 of b.
+func sumBytes(b []byte) string {
 	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
+	return hex.EncodeToString(sum[:])
 }
 
 // pinEnv returns environ with DABS_EGRESS_ALLOW_LOCAL and DABS_UPSTREAM_PROXY
@@ -282,21 +296,22 @@ func pinEnv(environ []string, allowLocal, upstream string) []string {
 	return out
 }
 
-// launch runs the engine laid out in dir under bun with environ, less what
-// engineEnv removes, logging to logFile, and waits for its socket to come up. The engine leads its own session, so
-// killing its process group ends it and anything it started. Its pid is
-// written to PIDFile, so a process that did not start it can stop it.
-func launch(dir string, logFile *os.File, environ []string) (*Engine, error) {
+// launch runs the engine laid out in dir under the bun binary at bun with
+// environ, less what engineEnv removes, logging to logFile, and waits for its
+// socket to come up. The engine leads its own session, so killing its process
+// group ends it and anything it started. Its pid is written to PIDFile, so a
+// process that did not start it can stop it.
+func launch(dir string, logFile *os.File, bun string, environ []string) (*Engine, error) {
 	socket := filepath.Join(dir, socketName)
 	caDir := filepath.Join(dir, "ca")
 	logPath := filepath.Join(dir, logFileName)
-	cmd := exec.Command("bun", filepath.Join(dir, programName), filepath.Join(dir, configName))
+	cmd := exec.Command(bun, filepath.Join(dir, programName), filepath.Join(dir, configName))
 	cmd.Env = engineEnv(environ)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start proxy engine (bun must be on PATH): %w", err)
+		return nil, fmt.Errorf("start proxy engine with %s: %w", bun, err)
 	}
 	pid := cmd.Process.Pid
 	// Collect the engine's exit status when it ends, so a dead engine does not

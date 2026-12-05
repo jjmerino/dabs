@@ -97,7 +97,7 @@ func (r *Relay) serveCarry(c Carry, ln net.Listener) {
 // the failure belongs to the dial that made it, never to the mount.
 func (r *Relay) carry(c Carry, conn net.Conn) {
 	defer conn.Close()
-	host, err := r.dialHeld(c.Dial)
+	host, err := r.dialHeld(c.Dial, nil)
 	if err != nil {
 		r.say("carry %s: %s did not answer for %s: %v", c.Listen, c.Dial, r.DialWait, err)
 		return
@@ -106,14 +106,21 @@ func (r *Relay) carry(c Carry, conn net.Conn) {
 	Couple(conn, host)
 }
 
-// dialHeld dials a host socket until it answers or DialWait runs out.
-func (r *Relay) dialHeld(path string) (net.Conn, error) {
+// dialHeld dials a host socket until it answers or DialWait runs out. missed,
+// when not nil, is called once, after the first dial that fails: it lets
+// whatever keeps the host socket's program running know at once, so the
+// program can be back before this crossing gives up.
+func (r *Relay) dialHeld(path string, missed func()) (net.Conn, error) {
 	deadline := time.Now().Add(r.DialWait)
 	wait := carryDialFirst
 	for {
 		conn, err := net.DialTimeout("unix", path, r.DialWait)
 		if err == nil {
 			return conn, nil
+		}
+		if missed != nil {
+			missed()
+			missed = nil
 		}
 		if time.Now().Add(wait).After(deadline) {
 			return nil, err

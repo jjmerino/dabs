@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"syscall"
+	"time"
 
 	"github.com/jjmerino/dabs/core/door"
 	"github.com/jjmerino/dabs/core/params"
@@ -42,10 +43,12 @@ func (r Real) resolvePortsFile() (string, error) {
 	return filepath.Join(home, ".dabs", portsFileName), nil
 }
 
-// Services runs `dabs services [serve | relay]`: with no subcommand it lists
-// what the boxes publish; `serve` forwards each one from a stable loopback port
-// and serves an index of them until interrupted; `relay` answers ONE box's
-// door, which is what dabs starts for a box whose recipe grants publishing.
+// Services runs `dabs services [serve | relay | keep]`: with no subcommand it
+// lists what the boxes publish; `serve` forwards each one from a stable
+// loopback port and serves an index of them until interrupted; `relay` answers
+// ONE box's door, which is what dabs starts for a box whose recipe grants
+// publishing; `keep` starts again every relay that stops answering, until
+// interrupted.
 func (r Real) Services(p params.Services) error {
 	switch {
 	case p.Relay:
@@ -56,6 +59,8 @@ func (r Real) Services(p params.Services) error {
 		return door.Run(p.Door, p.Dir, p.Egress, carries, os.Stderr)
 	case p.Serve:
 		return r.serveServices()
+	case p.Keep:
+		return r.keepServices(p.Every)
 	}
 	return r.listServices()
 }
@@ -157,4 +162,26 @@ func (r Real) serveServices() error {
 	}()
 	defer signal.Stop(sigs)
 	return srv.Serve(stop)
+}
+
+// defaultKeepEvery is how often `dabs services keep` asks every box's door.
+const defaultKeepEvery = 5 * time.Second
+
+// keepServices runs Keep until the terminal interrupts it, every seconds
+// apart (defaultKeepEvery when it is 0).
+func (r Real) keepServices(every int) error {
+	d := defaultKeepEvery
+	if every > 0 {
+		d = time.Duration(every) * time.Second
+	}
+	stop := make(chan struct{})
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigs
+		close(stop)
+	}()
+	defer signal.Stop(sigs)
+	r.Keep(stop, d, os.Stderr)
+	return nil
 }

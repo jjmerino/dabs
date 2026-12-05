@@ -80,7 +80,9 @@ func spawnRelay(doorPath, dir, logPath, egress string, carries []door.Carry) (in
 // hangs whoever reads its output. It logs to a file and leads its own session,
 // so reaping its pid takes the whole thing.
 func spawnRelayFrom(exe, doorPath, dir, logPath, egress string, carries []door.Carry) (int, error) {
-	logFile, err := os.Create(logPath)
+	// Appended to, not truncated: a relay started again for a live box keeps
+	// what the previous one wrote before it stopped.
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return 0, fmt.Errorf("door relay: %w", err)
 	}
@@ -102,9 +104,15 @@ func spawnRelayFrom(exe, doorPath, dir, logPath, egress string, carries []door.C
 		return 0, fmt.Errorf("door relay: %w", err)
 	}
 	pid := cmd.Process.Pid
+	// Collect the relay's exit status when it ends, so a dead relay does not
+	// stay a zombie while this process lives.
+	go func() { _ = cmd.Wait() }()
+	// The relay is ready when it answers on the door. Seeing the socket file is
+	// not enough: a relay that died leaves its file behind, and a relay started
+	// again for the same box would be taken as ready before it bound.
 	deadline := time.Now().Add(doorReady)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(doorPath); err == nil {
+		if err := door.Ping(doorPath, 100*time.Millisecond); err == nil {
 			return pid, nil
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -136,18 +144,20 @@ func reapRelay(pid int) {
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 }
 
-// reapSidecars stops the host-side processes one box owns — its proxy engine
-// and its door relay. Both pids live on the box node, so this must run BEFORE
+// reapSidecars stops the host-side processes one box owns — its door relay and
+// its proxy engine. Both pids live on the box node, so this must run BEFORE
 // the node record is removed, and it works from any dabs process, including one
-// that started neither.
+// that started neither. The relay goes first: it restarts an engine that stops
+// answering, so stopping the engine while the relay lives could have the relay
+// start another one.
 func (r Real) reapSidecars(instance string) {
-	proxy.Reap(r.boxProxy(instance))
 	// A box with no door has no relay, and asking to stop one that never existed
 	// is not a no-op worth making: the pid is the whole handle, so no pid is no
 	// call.
 	if pid := r.boxRelay(instance); pid != 0 {
 		r.unrelay(pid)
 	}
+	proxy.Reap(r.boxProxy(instance))
 }
 
 // boxRelay returns the door relay's pid as recorded on the box node named by

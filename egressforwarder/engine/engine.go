@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -21,6 +22,19 @@ import (
 
 //go:embed engine.ts
 var engineTS []byte
+
+// The files Start lays out in an engine's directory. Resume starts the engine
+// again from the same files.
+const (
+	programName = "engine.ts"
+	configName  = "config.json"
+	socketName  = "engine.sock"
+	logFileName = "engine.log"
+	// PIDFile holds the pid of the engine running from the directory. It is
+	// rewritten on every restart, so whoever reaps the box stops the engine
+	// that runs now, not only the one that was started first.
+	PIDFile = "engine.pid"
+)
 
 // HopConfig is one resolved chain entry handed to the engine: a built-in
 // directive (tls/egress) or a custom executor with an absolute module path.
@@ -72,18 +86,14 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	enginePath := filepath.Join(dir, "engine.ts")
-	if err := os.WriteFile(enginePath, engineTS, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, programName), engineTS, 0o600); err != nil {
 		return nil, err
 	}
-	caDir := filepath.Join(dir, "ca")
-	socket := filepath.Join(dir, "engine.sock")
-	cfgPath := filepath.Join(dir, "config.json")
-	cfg, err := json.Marshal(engineConfig{Socket: socket, CADir: caDir, Allow: policy.Allow, Deny: policy.Deny, Chain: chain})
+	cfg, err := json.Marshal(engineConfig{Socket: filepath.Join(dir, socketName), CADir: filepath.Join(dir, "ca"), Allow: policy.Allow, Deny: policy.Deny, Chain: chain})
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(cfgPath, cfg, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, configName), cfg, 0o600); err != nil {
 		return nil, err
 	}
 
@@ -91,12 +101,61 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 	// Its stdio must NOT inherit dabs's — a detached child holding dabs's stderr
 	// keeps that pipe open, hanging any caller that reads dabs's output. Log to a
 	// file (a debugging trail) and start a new session so it fully detaches.
-	logPath := filepath.Join(dir, "engine.log")
-	logFile, err := os.Create(logPath)
+	logFile, err := os.Create(filepath.Join(dir, logFileName))
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command("bun", enginePath, cfgPath)
+	defer logFile.Close()
+	e, err := launch(dir, logFile)
+	if err != nil {
+		return nil, err
+	}
+	relayWarnings(e.logPath()) // surface boot warnings (e.g. a hook outside a tls window)
+	return e, nil
+}
+
+// Resume starts the engine in dir again from the files Start left there: the
+// same engine.ts, the same config.json and the same CA, so a box that trusted
+// the CA before trusts the restarted engine too. The log is appended to, so
+// what the previous engine wrote before it stopped is kept. A keeper calls it
+// when the engine of a live box has stopped answering.
+func Resume(dir string) (*Engine, error) {
+	if !Resumable(dir) {
+		return nil, fmt.Errorf("proxy engine: %s holds no engine to resume", dir)
+	}
+	// The socket file of an engine that died stays behind. Removing it first
+	// makes the wait in launch see the new engine's socket, not the old file.
+	if err := os.Remove(filepath.Join(dir, socketName)); err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	logFile, err := os.OpenFile(filepath.Join(dir, logFileName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	defer logFile.Close()
+	return launch(dir, logFile)
+}
+
+// Resumable reports whether dir holds an engine that Start set up, that is its
+// program and its config. Only such a directory can be resumed.
+func Resumable(dir string) bool {
+	for _, name := range []string{programName, configName} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// launch runs the engine laid out in dir under bun, logging to logFile, and
+// waits for its socket to come up. The engine leads its own session, so
+// killing its process group ends it and anything it started. Its pid is
+// written to PIDFile, so a process that did not start it can stop it.
+func launch(dir string, logFile *os.File) (*Engine, error) {
+	socket := filepath.Join(dir, socketName)
+	caDir := filepath.Join(dir, "ca")
+	logPath := filepath.Join(dir, logFileName)
+	cmd := exec.Command("bun", filepath.Join(dir, programName), filepath.Join(dir, configName))
 	cmd.Env = engineEnv(os.Environ())
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -104,17 +163,38 @@ func Start(dir string, policy Policy, chain []HopConfig) (*Engine, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start proxy engine (bun must be on PATH): %w", err)
 	}
+	pid := cmd.Process.Pid
+	// Collect the engine's exit status when it ends, so a dead engine does not
+	// stay behind as a zombie while this process lives. Whether the engine is
+	// up is judged by its socket, not by this result.
+	go func() { _ = cmd.Wait() }()
+	if err := os.WriteFile(filepath.Join(dir, PIDFile), []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		return nil, fmt.Errorf("proxy engine: record pid: %w", err)
+	}
 	for i := 0; i < 200; i++ { // up to ~10s for the socket to appear
 		if _, e := os.Stat(socket); e == nil {
-			relayWarnings(logPath) // surface boot warnings (e.g. a hook outside a tls window)
-			return &Engine{Socket: socket, CACert: filepath.Join(caDir, "ca.crt"), CAPubDir: filepath.Join(caDir, "pub"), Dir: dir, PID: cmd.Process.Pid, cmd: cmd}, nil
+			return &Engine{Socket: socket, CACert: filepath.Join(caDir, "ca.crt"), CAPubDir: filepath.Join(caDir, "pub"), Dir: dir, PID: pid, cmd: cmd}, nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	_ = cmd.Process.Kill()
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
 	// The engine died before binding — its log holds the real reason (a module
 	// that would not import, a bad chain). Surface it instead of a bare timeout.
 	return nil, fmt.Errorf("proxy engine did not start: %s", engineLogTail(logPath))
+}
+
+// ReadPID returns the pid recorded in dir's PIDFile, or 0 when there is none.
+func ReadPID(dir string) int {
+	b, err := os.ReadFile(filepath.Join(dir, PIDFile))
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
 }
 
 // proxyEnv is what engineEnv removes when DABS_UPSTREAM_PROXY is set.
@@ -186,3 +266,6 @@ func (e *Engine) Stop() {
 		_ = e.cmd.Process.Kill()
 	}
 }
+
+// logPath returns the engine's log file.
+func (e *Engine) logPath() string { return filepath.Join(e.Dir, logFileName) }

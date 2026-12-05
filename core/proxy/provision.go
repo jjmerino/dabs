@@ -171,12 +171,20 @@ func buildChain(recipeName string, hops []recipe.ProxyHop, expandPath func(strin
 // this works from any dabs process, including a `dabs rm` that never started the
 // engine. A zero pid means the box had no proxy. Call it BEFORE the node record
 // is removed, or the pid is lost.
+//
+// The engine running now may not be the one pid names: the box's relay
+// restarts an engine that stopped answering, and the restarted engine's pid is
+// in the directory's engine.PIDFile. Both are stopped. Stop the relay first,
+// or it may start an engine again between this kill and the removal of dir.
 func Reap(pid int, dir string) {
 	if pid == 0 {
 		return
 	}
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 	if dir != "" {
+		if now := engine.ReadPID(dir); now > 0 && now != pid {
+			_ = syscall.Kill(-now, syscall.SIGKILL)
+		}
 		_ = os.RemoveAll(dir)
 	}
 }

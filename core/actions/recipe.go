@@ -804,6 +804,7 @@ func (r Real) buildBox(drv sandbox.Driver, recipeName, boxID, tip string, rec re
 	// listener that restarts is reached again on the next dial, instead of one
 	// dial in the gap finishing the mount for the box's life.
 	relayPID := 0
+	var relayRec *NodeRelay
 	boxDoor := sandbox.Mount{}
 	if rec.Publish || egressSock != "" || len(sockets) > 0 {
 		svcDir := ""
@@ -854,6 +855,7 @@ func (r Real) buildBox(drv sandbox.Driver, recipeName, boxID, tip string, rec re
 			return "", fmt.Errorf("recipe %q: %w", recipeName, derr)
 		}
 		relayPID = pid
+		relayRec = newNodeRelay(doorPath, svcDir, egressSock, carries)
 		sockets = carried
 		// The relay is listening now, but the box node that carries its pid is not
 		// written until the box is up: until then nothing else can reap it.
@@ -910,6 +912,7 @@ func (r Real) buildBox(drv sandbox.Driver, recipeName, boxID, tip string, rec re
 	}
 	box.ProxyPID, box.ProxyDir = proxyPID, proxyDir
 	box.RelayPID = relayPID
+	box.Relay = relayRec
 	if err := r.writeNode(box); err != nil {
 		return "", err
 	}

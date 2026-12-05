@@ -144,3 +144,23 @@ func TestEgressWithArgumentsIsRefused(t *testing.T) {
 		t.Fatalf("EGRESS with an argument = %v, want ERR", err)
 	}
 }
+
+// CONTRACT: a relay answers PING, and a door whose relay is gone does not.
+// PING is how a host process tells a live relay from a socket file a dead one
+// left behind.
+func TestPingTellsALiveRelayFromADeadOne(t *testing.T) {
+	dir := sockDir(t)
+	doorPath := filepath.Join(dir, "door.sock")
+	r := door.NewRelay("", io.Discard)
+	if err := r.Open(doorPath); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	go func() { _ = r.Serve() }()
+	if err := door.Ping(doorPath, time.Second); err != nil {
+		t.Fatalf("a live relay did not answer PING: %v", err)
+	}
+	_ = r.Close()
+	if err := door.Ping(doorPath, time.Second); err == nil {
+		t.Fatal("a closed relay's door answered PING")
+	}
+}

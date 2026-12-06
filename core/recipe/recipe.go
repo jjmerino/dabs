@@ -2,7 +2,8 @@
 // recipe is a fully declarative box: an image, what to mount/copy into it, its
 // env, and the command to run. Everything a box does is visible in the recipe —
 // nothing is hardcoded in Go. `dabs recipe sh` is just the bundled `sh`
-// recipe; the same box is reproducible by hand as a plain dabs recipe --no-command + dabs exec.
+// recipe; the same box is reproducible by hand as a plain
+// `dabs recipe --no-command` plus `dabs exec`.
 //
 // The registry is YAML (so it can carry comments) with a single top-level
 // `recipes:` map. It is the bundled default merged with the user's
@@ -91,7 +92,7 @@ func (r Recipe) EgressMode() string { return r.Egress.resolvedMode() }
 // the proxy mapping with its allow/deny patterns and http_proxy chain. The
 // mapping shape rides the json tags (the yaml tags are unmarshal-only), so a
 // registry dump round-trips the full egress spec.
-func (e Egress) MarshalYAML() (interface{}, error) {
+func (e Egress) MarshalYAML() (any, error) {
 	if len(e.Allow) == 0 && len(e.Deny) == 0 && len(e.HTTPProxy) == 0 {
 		return e.resolvedMode(), nil
 	}
@@ -99,7 +100,7 @@ func (e Egress) MarshalYAML() (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	var m map[string]interface{}
+	var m map[string]any
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, err
 	}
@@ -117,7 +118,7 @@ func (e Egress) MarshalJSON() ([]byte, error) {
 	if len(e.Allow) == 0 && len(e.Deny) == 0 && len(e.HTTPProxy) == 0 {
 		return json.Marshal(e.resolvedMode())
 	}
-	m := map[string]interface{}{}
+	m := map[string]any{}
 	if len(e.Allow) > 0 {
 		m[egressAllow] = e.Allow
 	}
@@ -139,7 +140,7 @@ const (
 
 // UnmarshalYAML accepts the scalar forms (`egress: open`) or the proxy mapping
 // (`egress: {allow: …, deny: …, http_proxy: [ ... ]}`).
-func (e *Egress) UnmarshalYAML(unmarshal func(interface{}) error) error {
+func (e *Egress) UnmarshalYAML(unmarshal func(any) error) error {
 	var s string
 	if err := unmarshal(&s); err == nil {
 		e.Mode = s
@@ -148,7 +149,7 @@ func (e *Egress) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	// Validate the mapping's KEYS on a permissive decode first, so a mis-keyed
 	// mapping gets the friendly "unknown key" diagnostic — decoding straight into
 	// the typed struct would fail with a raw decoder error.
-	var keys map[string]interface{}
+	var keys map[string]any
 	if err := unmarshal(&keys); err != nil {
 		return fmt.Errorf("egress: want a mode string (open|none) or a mapping with allow/deny/http_proxy: %w", err)
 	}
@@ -156,9 +157,9 @@ func (e *Egress) UnmarshalYAML(unmarshal func(interface{}) error) error {
 		return err
 	}
 	var m struct {
-		Allow     interface{} `yaml:"allow"`
-		Deny      interface{} `yaml:"deny"`
-		HTTPProxy []ProxyHop  `yaml:"http_proxy"`
+		Allow     any        `yaml:"allow"`
+		Deny      any        `yaml:"deny"`
+		HTTPProxy []ProxyHop `yaml:"http_proxy"`
 	}
 	if err := unmarshal(&m); err != nil {
 		return fmt.Errorf("egress: `http_proxy` must be a list of hops: %w", err)
@@ -173,7 +174,7 @@ func (e *Egress) UnmarshalJSON(b []byte) error {
 		e.Mode = s
 		return nil
 	}
-	var keys map[string]interface{}
+	var keys map[string]any
 	if err := json.Unmarshal(b, &keys); err != nil {
 		return fmt.Errorf("egress: want a mode string or a mapping with allow/deny/http_proxy: %w", err)
 	}
@@ -181,9 +182,9 @@ func (e *Egress) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	var m struct {
-		Allow     interface{} `json:"allow"`
-		Deny      interface{} `json:"deny"`
-		HTTPProxy []ProxyHop  `json:"http_proxy"`
+		Allow     any        `json:"allow"`
+		Deny      any        `json:"deny"`
+		HTTPProxy []ProxyHop `json:"http_proxy"`
 	}
 	if err := json.Unmarshal(b, &m); err != nil {
 		return fmt.Errorf("egress: `http_proxy` must be a list of hops: %w", err)
@@ -195,7 +196,7 @@ func (e *Egress) UnmarshalJSON(b []byte) error {
 // untyped (a comma-separated string or a list, the user's choice); the chain is
 // already typed. A mapping is always proxy mode — even with no http_proxy chain,
 // an allow/deny gate routes egress through the engine to be enforced.
-func (e *Egress) setMapping(allow, deny interface{}, chain []ProxyHop) error {
+func (e *Egress) setMapping(allow, deny any, chain []ProxyHop) error {
 	al, err := toPatternList(egressAllow, allow)
 	if err != nil {
 		return err
@@ -211,7 +212,7 @@ func (e *Egress) setMapping(allow, deny interface{}, chain []ProxyHop) error {
 // checkEgressMapKeys validates that a mapping egress carries only the known keys
 // and at least one of them. It runs on a type-agnostic key set so the diagnostic
 // is the same friendly message whatever a value's shape.
-func checkEgressMapKeys(keys map[string]interface{}) error {
+func checkEgressMapKeys(keys map[string]any) error {
 	if len(keys) == 0 {
 		return errors.New("egress: an empty mapping — say open, none, or give allow/deny/http_proxy")
 	}
@@ -227,7 +228,7 @@ func checkEgressMapKeys(keys map[string]interface{}) error {
 
 // toPatternList coerces an allow/deny value into a pattern list: a YAML/JSON
 // list of strings, or a single comma-separated string ("a.com, *.b.com").
-func toPatternList(field string, v interface{}) ([]string, error) {
+func toPatternList(field string, v any) ([]string, error) {
 	switch x := v.(type) {
 	case nil:
 		return nil, nil
@@ -266,9 +267,9 @@ type ProxyHop struct {
 	// (it pins its cert, or its terminator will not bind) is tunnelled through
 	// un-inspected instead of refused. Default false = fail closed (refuse). For
 	// an OBSERVE-only proxy; never for a credential-injecting one.
-	FailOpen bool                   `json:"fail_open,omitempty" yaml:"-"`
-	Module   string                 `json:"module,omitempty" yaml:"-"` // module path; empty if a tls hop
-	Config   map[string]interface{} `json:"config,omitempty" yaml:"-"` // a module hop's extra config (excludes `module`)
+	FailOpen bool           `json:"fail_open,omitempty" yaml:"-"`
+	Module   string         `json:"module,omitempty" yaml:"-"` // module path; empty if a tls hop
+	Config   map[string]any `json:"config,omitempty" yaml:"-"` // a module hop's extra config (excludes `module`)
 }
 
 // TLS boundary directives.
@@ -277,10 +278,16 @@ const (
 	tlsOriginate = "originate"
 )
 
-// IsTLS / IsModule classify a hop; IsTerminate / IsOriginate name the boundary.
-func (h ProxyHop) IsTLS() bool       { return h.TLS != "" }
-func (h ProxyHop) IsModule() bool    { return h.Module != "" }
+// IsTLS reports whether h is a tls boundary directive.
+func (h ProxyHop) IsTLS() bool { return h.TLS != "" }
+
+// IsModule reports whether h is a hook module.
+func (h ProxyHop) IsModule() bool { return h.Module != "" }
+
+// IsTerminate reports whether h is a `tls: terminate` directive.
 func (h ProxyHop) IsTerminate() bool { return h.TLS == tlsTerminate }
+
+// IsOriginate reports whether h is a `tls: originate` directive.
 func (h ProxyHop) IsOriginate() bool { return h.TLS == tlsOriginate }
 
 // Label is a module hop's identity in engine logs: its `name:` config if given,
@@ -300,8 +307,8 @@ func (h ProxyHop) Label() string {
 
 // UnmarshalYAML decodes one chain entry: a mapping keyed by `tls` (a directive)
 // or `module` (a hook + its config).
-func (h *ProxyHop) UnmarshalYAML(unmarshal func(interface{}) error) error {
-	var m map[string]interface{}
+func (h *ProxyHop) UnmarshalYAML(unmarshal func(any) error) error {
+	var m map[string]any
 	if err := unmarshal(&m); err != nil {
 		return fmt.Errorf("proxy hop: want a mapping like `tls: terminate` or `module: path`: %w", err)
 	}
@@ -310,7 +317,7 @@ func (h *ProxyHop) UnmarshalYAML(unmarshal func(interface{}) error) error {
 
 // UnmarshalJSON mirrors UnmarshalYAML for the JSON decode path.
 func (h *ProxyHop) UnmarshalJSON(b []byte) error {
-	var m map[string]interface{}
+	var m map[string]any
 	if err := json.Unmarshal(b, &m); err != nil {
 		return fmt.Errorf("proxy hop: want an object like {\"tls\":\"terminate\"} or {\"module\":\"path\"}: %w", err)
 	}
@@ -319,12 +326,12 @@ func (h *ProxyHop) UnmarshalJSON(b []byte) error {
 
 // set classifies a hop mapping as a tls directive or a module hook, normalizing
 // nested maps so Config round-trips to JSON for the engine.
-func (h *ProxyHop) set(m map[string]interface{}) error {
+func (h *ProxyHop) set(m map[string]any) error {
 	nv, err := normalizeYAML(m)
 	if err != nil {
 		return err
 	}
-	m = nv.(map[string]interface{})
+	m = nv.(map[string]any)
 	if tv, ok := m[proxyTLS]; ok {
 		s, ok := tv.(string)
 		if !ok {
@@ -346,7 +353,7 @@ func (h *ProxyHop) set(m map[string]interface{}) error {
 			case proxyFailOpen:
 				b, ok := v.(bool)
 				if !ok {
-					return fmt.Errorf("proxy hop: `fail_open` must be true or false")
+					return errors.New("proxy hop: `fail_open` must be true or false")
 				}
 				h.FailOpen = b
 			default:
@@ -361,10 +368,10 @@ func (h *ProxyHop) set(m map[string]interface{}) error {
 	if mv, ok := m[proxyModule]; ok {
 		s, ok := mv.(string)
 		if !ok {
-			return fmt.Errorf("proxy hop: `module` must be a path string")
+			return errors.New("proxy hop: `module` must be a path string")
 		}
 		h.Module = s
-		cfg := map[string]interface{}{}
+		cfg := map[string]any{}
 		for k, v := range m {
 			if k != proxyModule {
 				cfg[k] = v
@@ -393,8 +400,8 @@ const (
 
 // toStringList coerces a normalized YAML/JSON value into a []string, rejecting a
 // non-list or a non-string element — used for a `tls: terminate` domains list.
-func toStringList(v interface{}) ([]string, error) {
-	items, ok := v.([]interface{})
+func toStringList(v any) ([]string, error) {
+	items, ok := v.([]any)
 	if !ok {
 		return nil, fmt.Errorf("want a list, got %T", v)
 	}
@@ -409,13 +416,13 @@ func toStringList(v interface{}) ([]string, error) {
 	return out, nil
 }
 
-// normalizeYAML rewrites yaml.v2's map[interface{}]interface{} into
-// map[string]interface{} recursively, so a hop's Config is JSON-serializable
+// normalizeYAML rewrites yaml.v2's map[any]any into
+// map[string]any recursively, so a hop's Config is JSON-serializable
 // when handed to the proxy engine. A non-string config key is an error.
-func normalizeYAML(v interface{}) (interface{}, error) {
+func normalizeYAML(v any) (any, error) {
 	switch x := v.(type) {
-	case map[interface{}]interface{}:
-		m := make(map[string]interface{}, len(x))
+	case map[any]any:
+		m := make(map[string]any, len(x))
 		for k, val := range x {
 			ks, ok := k.(string)
 			if !ok {
@@ -428,8 +435,8 @@ func normalizeYAML(v interface{}) (interface{}, error) {
 			m[ks] = nv
 		}
 		return m, nil
-	case map[string]interface{}:
-		m := make(map[string]interface{}, len(x))
+	case map[string]any:
+		m := make(map[string]any, len(x))
 		for k, val := range x {
 			nv, err := normalizeYAML(val)
 			if err != nil {
@@ -438,7 +445,7 @@ func normalizeYAML(v interface{}) (interface{}, error) {
 			m[k] = nv
 		}
 		return m, nil
-	case []interface{}:
+	case []any:
 		for i := range x {
 			nv, err := normalizeYAML(x[i])
 			if err != nil {
@@ -492,11 +499,10 @@ func validatePattern(recipeName, field, p string) error {
 	if err := rejectControl(fmt.Sprintf("egress %s pattern in recipe %q", field, recipeName), p); err != nil {
 		return err
 	}
-	rest := p
 	if p == "*" {
 		return nil
 	}
-	rest = strings.TrimPrefix(rest, "*.")
+	rest := strings.TrimPrefix(p, "*.")
 	if rest == "" || strings.ContainsAny(rest, "*/ ") {
 		return fmt.Errorf("recipe %q: egress %s pattern %q — a pattern is `*`, `*.example.com`, or an exact hostname", recipeName, field, p)
 	}
@@ -583,7 +589,7 @@ func (r *ImageRef) UnmarshalJSON(b []byte) error {
 // UnmarshalYAML accepts either "image: claude" (a scalar) or
 // "image: {dockerfile: …}" (a mapping), matching UnmarshalJSON for the YAML
 // decode path.
-func (r *ImageRef) UnmarshalYAML(unmarshal func(interface{}) error) error {
+func (r *ImageRef) UnmarshalYAML(unmarshal func(any) error) error {
 	var s string
 	if err := unmarshal(&s); err == nil {
 		r.Name = s
@@ -743,10 +749,10 @@ func checkRecipeKeys(data []byte) error {
 	}
 	for _, item := range raw.Recipes {
 		if item.Key == nil {
-			return fmt.Errorf("a recipe name is null (`null:`); recipe names must be plain text")
+			return errors.New("a recipe name is null (`null:`); recipe names must be plain text")
 		}
 		if k := reflect.ValueOf(item.Key).Kind(); k == reflect.Map || k == reflect.Slice {
-			return fmt.Errorf("a recipe name is a structured key (a mapping or sequence); recipe names must be plain text")
+			return errors.New("a recipe name is a structured key (a mapping or sequence); recipe names must be plain text")
 		}
 	}
 	return nil
@@ -769,10 +775,10 @@ func validate(reg Registry) error {
 	return nil
 }
 
-// Validate is that gate for ONE recipe, under the name it is known by. A recipe
-// that never came from a recipes file — one a Go caller built in memory and
-// handed straight to a boot — meets the same checks a parsed one does, so no
-// entry point is a way past them.
+// Validate runs the checks validate runs, for one recipe under the name it is
+// known by. A recipe that never came from a recipes file, such as one a Go
+// caller built in memory and passed straight to a boot, gets the same checks
+// as a parsed one.
 func Validate(name string, rec Recipe) error {
 	if err := rejectControl(fmt.Sprintf("recipe name %q", name), name); err != nil {
 		return err

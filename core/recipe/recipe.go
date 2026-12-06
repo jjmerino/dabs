@@ -58,7 +58,9 @@ type Recipe struct {
 //     `*.example.com` (any subdomain, not the apex), or `*` (all). Written as
 //     a comma-separated string or a YAML list.
 //   - CONTENT (HTTP/1.1 only): `http_proxy:` — an ordered chain of tls
-//     boundary directives and hook modules that inspect decrypted HTTP.
+//     boundary directives and hook modules that inspect decrypted HTTP. A
+//     WebSocket handshake is inspected like any request; after the origin's
+//     101 its frames pass through untouched.
 //
 // The default is open: dabs is a dev tool, and a box that silently reaches
 // nowhere confuses far more than it protects — locking egress down is an opt-in.

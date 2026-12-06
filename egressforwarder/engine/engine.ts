@@ -19,6 +19,17 @@
  *   never buffering. Non-HTTP traffic inside a terminate window (h2, a raw
  *   protocol) is re-originated untouched (a transparent tunnel), so
  *   terminating a domain never costs the box its other protocols to it.
+ *   A WebSocket handshake (or any HTTP/1.1 Upgrade) is one request: the
+ *   request hooks see its head, and the response hooks see the origin's
+ *   answer. When the origin answers 101 Switching Protocols, the engine
+ *   writes the 101 to the box and then copies bytes both ways untouched
+ *   until either side closes. onRequestChunk and onResponseChunk never see
+ *   those bytes, because they are frames of another protocol, not an HTTP
+ *   body. Any other answer is relayed as a normal response. A switched
+ *   connection with no traffic stays open for as long as both sides keep
+ *   it. When the origin stops reading while the box still has bytes for it,
+ *   the engine closes both sides once it has waited UPGRADE_STALL_MS for the
+ *   origin to take them.
  *
  * Under all three, every connection the engine opens is to an address it has
  * checked: no loopback, private, link-local or other local address, and none
@@ -157,6 +168,8 @@ interface EngineConfig {
   connectTimeoutMs?: number;
   /** Replaces HELLO_WAIT_MS. For tests. */
   helloTimeoutMs?: number;
+  /** Replaces UPGRADE_STALL_MS. For tests. */
+  upgradeStallMs?: number;
   /**
    * An HTTP proxy URL every destination is reached through (see
    * parseUpstream). Absent, the engine reads DABS_UPSTREAM_PROXY.
@@ -769,6 +782,14 @@ const systemConnect: Connect = (address, port) =>
  * the next.
  */
 export const CONNECT_ATTEMPT_MS = 5_000;
+
+/**
+ * How long a switched connection waits for its origin to take bytes the box
+ * sent. When it runs out, the engine closes both sides, because the box is
+ * held back meanwhile and its close cannot be seen. It does not bound
+ * idleness: a connection with nothing to send waits on no timer.
+ */
+export const UPGRADE_STALL_MS = 60_000;
 
 /**
  * Connects to the first address that answers. An address that neither
@@ -1406,12 +1427,24 @@ export function firstChunk(
 
 // Streaming reader: pull bytes off a duplex as they arrive.
 
+/** The queued bytes at which makePull pauses its socket. */
+const PULL_PAUSE_BYTES = 4 << 20;
+
+/** The queued bytes at which makePull resumes a socket it paused. */
+const PULL_RESUME_BYTES = 1 << 20;
+
 /**
  * Returns a promise-based pull over a socket's data/end/error, so the HTTP
- * parser can `await` the next bytes without buffering the whole stream.
+ * parser can `await` the next bytes without buffering the whole stream. When
+ * the reader falls behind, for example because the destination it writes to
+ * is not reading, the queue grows to PULL_PAUSE_BYTES and the socket is
+ * paused, so the sender is held back instead of filling memory. It resumes
+ * once the reader has taken the queue down to PULL_RESUME_BYTES.
  */
 function makePull(sock: NodeJS.ReadableStream): () => Promise<Buffer | null> {
   const queue: Buffer[] = [];
+  let queued = 0;
+  let paused = false;
   let waiting: ((b: Buffer | null) => void) | null = null;
   let ended = false;
   let errored: Error | null = null;
@@ -1420,11 +1453,26 @@ function makePull(sock: NodeJS.ReadableStream): () => Promise<Buffer | null> {
       const w = waiting;
       waiting = null;
       w(d);
-    } else {
-      queue.push(d);
+      return;
+    }
+    queue.push(d);
+    queued += d.length;
+    if (!paused && queued >= PULL_PAUSE_BYTES) {
+      paused = true;
+      sock.pause();
     }
   });
   sock.on('end', () => {
+    ended = true;
+    if (waiting) {
+      const w = waiting;
+      waiting = null;
+      w(null);
+    }
+  });
+  // A socket destroyed without an end (by this engine, or a reset) ends the
+  // stream too, so a reader waiting on it is not left waiting forever.
+  sock.on('close', () => {
     ended = true;
     if (waiting) {
       const w = waiting;
@@ -1441,9 +1489,15 @@ function makePull(sock: NodeJS.ReadableStream): () => Promise<Buffer | null> {
     }
   });
   return () => new Promise<Buffer | null>((resolve) => {
-    // queue is not empty, so shift returns a chunk.
     if (queue.length) {
-      return resolve(queue.shift()!);
+      // queue is not empty, so shift returns a chunk.
+      const d = queue.shift()!;
+      queued -= d.length;
+      if (paused && queued <= PULL_RESUME_BYTES) {
+        paused = false;
+        sock.resume();
+      }
+      return resolve(d);
     }
     if (ended || errored) {
       return resolve(null);
@@ -1664,10 +1718,34 @@ function chunkEncode(b: Buffer): Buffer {
   ]);
 }
 
+/** An HTTP field name: one or more token characters (RFC 9110, 5.6.2). */
+const FIELD_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+/** An HTTP field value as latin1 can carry it: tab, space, VCHAR, obs-text. */
+const FIELD_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
+
+/**
+ * Returns one header line for a head the engine writes itself. Throws when
+ * the name is not an HTTP token or the value holds anything but tab, visible
+ * ASCII, space and the bytes 0x80-0xFF, so a hook cannot end the line early
+ * and add headers of its own. The head is encoded as latin1, which keeps
+ * only the low byte of a character, so a character above 0xFF is refused
+ * too: U+010D would otherwise reach the wire as CR.
+ */
+function fieldLine(name: string, value: string): string {
+  if (!FIELD_NAME.test(name)) {
+    throw new Error(`header name ${JSON.stringify(name)} is not a token`);
+  }
+  if (!FIELD_VALUE.test(value)) {
+    throw new Error(`header ${name} has a character not allowed in a value`);
+  }
+  return `${name}: ${value}\r\n`;
+}
+
 /**
  * Builds the status line and header block for the box, using chunked
- * transfer (the body length is unknown until hooks finish streaming). Header
- * VALUES are checked for CRLF: a hook value carrying "\r\n" must not split
+ * transfer (the body length is unknown until hooks finish streaming). Each
+ * header line is checked by fieldLine, so a hook name or value cannot split
  * the response and smuggle headers. Throws on an invalid header (the caller
  * fails closed with a 502).
  */
@@ -1681,10 +1759,7 @@ function serializeResponseHead(
       continue;
     }
     for (const one of Array.isArray(v) ? v : [v]) {
-      if (/[\r\n]/.test(one)) {
-        throw new Error(`header ${k} carries CRLF`);
-      }
-      out += `${k}: ${one}\r\n`;
+      out += fieldLine(k, one);
     }
   }
   out += 'Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n';
@@ -1708,6 +1783,8 @@ interface ServeOptions {
   scheme: 'http' | 'https';
   /** Opens the connection to the origin. */
   dial: Dial;
+  /** How long a switched connection waits for its origin to take bytes. */
+  stallMs: number;
 }
 
 /** A response a hook gave in place of the origin's. */
@@ -1715,6 +1792,19 @@ interface LocalResponse {
   status: number;
   headers: Record<string, string>;
   body: Buffer;
+}
+
+/** The origin's socket after it switched protocols. */
+interface SwitchedSocket {
+  socket: net.Socket;
+  /** The bytes the origin sent after its 101 head. */
+  head: Buffer;
+}
+
+/** How the origin answered: a response, and its socket if it switched. */
+interface OriginAnswer {
+  res: http.IncomingMessage;
+  switched?: SwitchedSocket;
 }
 
 /**
@@ -1726,7 +1816,8 @@ interface LocalResponse {
 async function serveHTTP(
     client: net.Socket | tls.TLSSocket, initial: Buffer,
     options: ServeOptions): Promise<void> {
-  const {contentHops, forwardToUpstream, host, port, scheme, dial} = options;
+  const {contentHops, forwardToUpstream, host, port, scheme, dial, stallMs} =
+      options;
   const reader = new BufReader(makePull(client), initial);
   const rawHead = await reader.readUntil('\r\n\r\n');
   if (rawHead === null) {
@@ -1745,6 +1836,10 @@ async function serveHTTP(
   const path = scheme === 'http' && /^https?:\/\//i.test(m[2]) ?
       new URL(m[2]).pathname + new URL(m[2]).search :
       m[2];
+
+  // Whether the box asked to switch protocols is read from its own head,
+  // before any hook runs. A hook may still change the Upgrade header's value.
+  const upgrade = isUpgrade(method, headers);
 
   const seq: Traversal[] = contentHops.map((hop) => ({hop, ctx: {}}));
   const reqHead: RequestHead = {host, port, method, path, headers};
@@ -1824,7 +1919,9 @@ async function serveHTTP(
     outHeaders[k] = v;
   }
   outHeaders['host'] = authority;
-  outHeaders['connection'] = 'close';
+  // An upgrade keeps its Upgrade header (copied above) and asks the origin to
+  // upgrade. Every other request closes after its response.
+  outHeaders['connection'] = upgrade ? 'Upgrade' : 'close';
 
   // The connection is opened by dial, which checks the address; the HTTP
   // client gets that socket and never looks the name up itself. TLS to the
@@ -1854,20 +1951,36 @@ async function serveHTTP(
       {host, port, method, path, headers: outHeaders, createConnection};
   const upReq = mod.request(requestOptions);
 
-  const upResPromise = new Promise<http.IncomingMessage>((resolve, reject) => {
-    upReq.on('response', resolve);
+  // node reports a 101 as "upgrade", not "response", and hands over the
+  // socket with any bytes the origin sent after the head. The listener is
+  // added only for an upgrade request, so a 101 the box did not ask for has
+  // no listener and node closes the connection (a 502 below).
+  const answerPromise = new Promise<OriginAnswer>((resolve, reject) => {
+    upReq.on('response', (res) => {
+      resolve({res});
+    });
+    if (upgrade) {
+      upReq.on('upgrade', (res, socket, head) => {
+        resolve({res, switched: {socket, head}});
+      });
+    }
     upReq.on('error', reject);
   });
 
-  // Pump the request body up, one transformed chunk at a time.
+  // Pump the request body up, one transformed chunk at a time. An upgrade's
+  // body (a WebSocket handshake has none) passes untouched: whatever a hook
+  // returned for it, even for the end of the body, would reach the origin
+  // ahead of the box's first frame.
   try {
     for await (const chunk of bodyChunks(reader, reqHead.headers, method)) {
-      const out = await applyDataChunk(seq, 'onRequestChunk', chunk);
+      const out =
+          upgrade ? chunk : await applyDataChunk(seq, 'onRequestChunk', chunk);
       if (out.length) {
         upReq.write(out);
       }
     }
-    const tail = await applyEOF(seq, 'onRequestChunk');
+    const tail =
+        upgrade ? Buffer.alloc(0) : await applyEOF(seq, 'onRequestChunk');
     if (tail.length) {
       upReq.write(tail);
     }
@@ -1881,9 +1994,9 @@ async function serveHTTP(
     return;
   }
 
-  let upRes: http.IncomingMessage;
+  let answer: OriginAnswer;
   try {
-    upRes = await upResPromise;
+    answer = await answerPromise;
   } catch (e) {
     client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
     const msg = (e as Error)?.message ?? String(e);
@@ -1891,6 +2004,7 @@ async function serveHTTP(
     console.error(`warning: upstream error for ${host}: ${msg}`);
     return;
   }
+  const upRes = answer.res;
   logEvent({t: 'upstream', host, path, status: upRes.statusCode ?? 0});
 
   const respHead: ResponseHead =
@@ -1898,7 +2012,344 @@ async function serveHTTP(
   for (const [k, v] of Object.entries(upRes.headers)) {
     respHead.headers[k] = Array.isArray(v) ? v.join(', ') : String(v ?? '');
   }
+  if (answer.switched) {
+    await relayUpgrade({
+      client,
+      reader,
+      upSock: answer.switched.socket,
+      upHead: answer.switched.head,
+      head: respHead,
+      respSeq,
+      host,
+      path,
+      rawHeaders: upRes.headers,
+      stallMs,
+    });
+    return;
+  }
   await writeResponse(client, respHead, upRes, respSeq, host, upRes.headers);
+  if (upgrade) {
+    // The request asked the origin to keep the connection (Connection:
+    // Upgrade), and it answered without switching; nothing else uses it.
+    upReq.destroy();
+    sock.destroy();
+  }
+}
+
+/**
+ * Reports whether a request head asks to switch protocols: a GET with no
+ * body, a Connection header with the token "upgrade" and an Upgrade header
+ * naming the protocol. Any other request is sent as a normal request, so its
+ * body passes through onRequestChunk even when it carries Upgrade headers.
+ * Header names are lowercase here (parseHeadLines).
+ */
+function isUpgrade(method: string, headers: Record<string, string>): boolean {
+  if (method !== 'GET' || headers['transfer-encoding'] !== undefined) {
+    return false;
+  }
+  const length = headers['content-length'];
+  if (length !== undefined && length.trim() !== '0') {
+    return false;
+  }
+  const tokens = (headers['connection'] ?? '')
+                     .toLowerCase()
+                     .split(',')
+                     .map((t) => t.trim());
+  return tokens.includes('upgrade') && (headers['upgrade'] ?? '').trim() !== '';
+}
+
+/**
+ * Returns the head the box gets with set-cookie as separate lines, from the
+ * origin's array, but only while the hooks left the joined value as it was.
+ * A hook that removed or rewrote set-cookie keeps what it wrote.
+ */
+function withSetCookieLines(
+    headers: Record<string, string>,
+    raw: http.IncomingHttpHeaders | undefined):
+    Record<string, string | string[]> {
+  const out: Record<string, string | string[]> = {...headers};
+  const lines = raw?.['set-cookie'];
+  if (Array.isArray(lines) && out['set-cookie'] === lines.join(', ')) {
+    out['set-cookie'] = lines;
+  }
+  return out;
+}
+
+/** What relayUpgrade needs once the origin has switched protocols. */
+interface UpgradeRelay {
+  client: net.Socket | tls.TLSSocket;
+  /** The box's reader, which may already hold bytes sent after the head. */
+  reader: BufReader;
+  /** The origin's switched socket. */
+  upSock: net.Socket;
+  /** The bytes the origin sent after its 101 head. */
+  upHead: Buffer;
+  /** The origin's 101 head, before onResponse runs. */
+  head: ResponseHead;
+  respSeq: Traversal[];
+  host: string;
+  path: string;
+  /** The origin's headers as node parsed them, for a multi-valued one. */
+  rawHeaders: http.IncomingHttpHeaders;
+  stallMs: number;
+}
+
+/** The state both copy directions of a switched connection share. */
+interface Switched {
+  client: net.Socket | tls.TLSSocket;
+  upSock: net.Socket;
+  /** Bytes copied from the box to the origin. */
+  bytesUp: number;
+  /** Bytes copied from the origin to the box. */
+  bytesDown: number;
+  /** Who closed the connection, or '' while it is open. */
+  closedBy: string;
+  /** Closes both sides once, and records who closed them. */
+  close: (by: string) => void;
+}
+
+/**
+ * Answers the box after the origin switched protocols. It runs onResponse
+ * (reverse) over the 101 head and writes it to the box. Then it copies bytes
+ * both ways untouched until either side closes, and closing one side closes
+ * the other. No chunk hook runs on these bytes. If a hook changes the status
+ * away from 101, the box gets that status with no body and the origin's
+ * connection is closed.
+ */
+async function relayUpgrade(relay: UpgradeRelay): Promise<void> {
+  const {client, reader, upSock, upHead, host, path, stallMs} = relay;
+  const resHead = await runOnResponse(relay.respSeq, relay.head, host);
+  const status = Number(resHead.status);
+  if (status !== 101) {
+    upSock.destroy();
+    await writeResponse(
+        client, {status, headers: resHead.headers},
+        singleChunk(Buffer.alloc(0)), [], host);
+    return;
+  }
+  const outHeaders = withSetCookieLines(resHead.headers, relay.rawHeaders);
+  let switchHead: Buffer;
+  try {
+    switchHead = serializeSwitchHead(outHeaders);
+  } catch {
+    upSock.destroy();
+    client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    return;
+  }
+  client.write(switchHead);
+  const protocol = resHead.headers['upgrade'] ?? '';
+  logEvent({t: 'upgrade', host, path, protocol});
+
+  // When one side closes, the other is ended, so the bytes already written
+  // to it are flushed, and then destroyed, so a peer that keeps its half
+  // open is not left holding the connection.
+  const conn: Switched = {
+    client,
+    upSock,
+    bytesUp: 0,
+    bytesDown: 0,
+    closedBy: '',
+    close: (by: string) => {
+      if (conn.closedBy) {
+        return;
+      }
+      conn.closedBy = by;
+      logEvent({
+        t: 'upgrade-close',
+        host,
+        path,
+        closedBy: by,
+        bytesUp: conn.bytesUp,
+        bytesDown: conn.bytesDown,
+      });
+      endThenDestroy(client);
+      endThenDestroy(upSock);
+    },
+  };
+  upSock.on('error', () => {
+    conn.close('origin');
+  });
+  upSock.on('close', () => {
+    conn.close('origin');
+  });
+  copyOriginToBox(conn, upHead);
+  await copyBoxToOrigin(conn, reader, stallMs);
+}
+
+/**
+ * Builds the 101 head for the box. Like serializeResponseHead it checks each
+ * header line with fieldLine, but it keeps Connection and Upgrade and adds no
+ * framing, because no HTTP body follows a 101.
+ */
+function serializeSwitchHead(
+    headers: Record<string, string | string[]>): Buffer {
+  let out = 'HTTP/1.1 101 Switching Protocols\r\n';
+  for (const [k, v] of Object.entries(headers)) {
+    for (const one of Array.isArray(v) ? v : [v]) {
+      out += fieldLine(k, one);
+    }
+  }
+  return Buffer.from(out + '\r\n', 'latin1');
+}
+
+/**
+ * Copies origin to box. The bytes the origin sent with its 101 go first. The
+ * origin is paused while the box is not taking bytes.
+ */
+function copyOriginToBox(conn: Switched, upHead: Buffer): void {
+  const {client, upSock} = conn;
+  if (upHead.length) {
+    conn.bytesDown += upHead.length;
+    client.write(upHead);
+  }
+  upSock.on('data', (d: Buffer) => {
+    conn.bytesDown += d.length;
+    if (!client.write(d)) {
+      upSock.pause();
+    }
+  });
+  client.on('drain', () => {
+    upSock.resume();
+  });
+  upSock.resume();
+}
+
+/**
+ * Copies box to origin, through the reader, which may already hold bytes the
+ * box sent right after its handshake. The reader ends when the box's stream
+ * ends, closes or fails, and that closes the origin's side. While the origin
+ * is not reading, the reader stops taking bytes, so its queue fills and the
+ * box's socket is paused (makePull). If the box's socket closes or fails
+ * meanwhile, the relay stops waiting for the origin: it hands the origin what
+ * the reader still holds and closes, and endThenDestroy bounds how long those
+ * bytes may take to flush. A box that closes after the pause is seen once the
+ * origin reads again, because its close is behind the bytes it sent before
+ * it. So a wait for the origin that lasts stallMs closes both sides, logged
+ * as closed by "stall"; the byte counts include what the origin had not yet
+ * taken.
+ */
+async function copyBoxToOrigin(
+    conn: Switched, reader: BufReader, stallMs: number): Promise<void> {
+  const {client, upSock} = conn;
+  let boxGone = client.destroyed;
+  const onBoxGone = () => {
+    boxGone = true;
+  };
+  client.on('close', onBoxGone);
+  client.on('error', onBoxGone);
+  try {
+    for (;;) {
+      const chunk = await reader.readSome(65536);
+      if (!chunk.length) {
+        break;
+      }
+      conn.bytesUp += chunk.length;
+      if (!upSock.write(chunk) && !boxGone) {
+        const how = await originDrainedOrBoxGone(upSock, client, stallMs);
+        if (how === 'stall') {
+          conn.close('stall');
+        }
+      }
+      if (conn.closedBy) {
+        return;
+      }
+    }
+    conn.close('box');
+  } finally {
+    client.removeListener('close', onBoxGone);
+    client.removeListener('error', onBoxGone);
+  }
+}
+
+/**
+ * Waits until the origin's socket drains or closes, or the box's socket
+ * closes or fails, and answers "ok". After stallMs with none of these it
+ * answers "stall". It removes the listeners that did not fire and the timer,
+ * so a long connection does not collect one per blocked write.
+ */
+function originDrainedOrBoxGone(
+    upSock: net.Socket, client: net.Socket | tls.TLSSocket,
+    stallMs: number): Promise<'ok' | 'stall'> {
+  return new Promise<'ok' | 'stall'>((resolve) => {
+    const finish = (how: 'ok' | 'stall') => {
+      clearTimeout(timer);
+      upSock.removeListener('drain', done);
+      upSock.removeListener('close', done);
+      client.removeListener('close', done);
+      client.removeListener('error', done);
+      resolve(how);
+    };
+    const done = () => {
+      finish('ok');
+    };
+    const timer = setTimeout(() => {
+      finish('stall');
+    }, stallMs);
+    upSock.on('drain', done);
+    upSock.on('close', done);
+    client.on('close', done);
+    client.on('error', done);
+  });
+}
+
+/**
+ * How long endThenDestroy waits for a peer to read the bytes written before
+ * the end.
+ */
+const UPGRADE_FLUSH_MS = 5_000;
+
+/**
+ * Ends a socket and destroys it once its writes are flushed, or after
+ * UPGRADE_FLUSH_MS when the peer does not read them.
+ */
+function endThenDestroy(s: net.Socket | tls.TLSSocket): void {
+  if (s.destroyed) {
+    return;
+  }
+  setTimeout(() => {
+    s.destroy();
+  }, UPGRADE_FLUSH_MS).unref();
+  if (s.writableFinished) {
+    s.destroy();
+    return;
+  }
+  s.once('finish', () => {
+    s.destroy();
+  });
+  if (!s.writableEnded) {
+    s.end();
+  }
+}
+
+/**
+ * Runs onResponse (reverse) over a response head and returns the head the box
+ * should get. A hook that throws is skipped.
+ */
+async function runOnResponse(
+    respSeq: Traversal[],
+    head: {status: number; headers: Record<string, string>},
+    host: string): Promise<ResponseHead> {
+  const resHead: ResponseHead =
+      {host, status: head.status, headers: {...head.headers}};
+  for (const t of respSeq) {
+    const fn = t.hop.handler?.onResponse;
+    if (!fn) {
+      continue;
+    }
+    try {
+      const r = await callHook(fn.call(t.hop.handler, resHead, t.ctx));
+      if (r?.status != null) {
+        resHead.status = Number(r.status);
+      }
+      if (r?.headers) {
+        Object.assign(resHead.headers, r.headers as Record<string, string>);
+      }
+    } catch (e) {
+      const msg = (e as Error)?.message ?? e;
+      console.error(`warning: onResponse hook failed for ${host}: ${msg}`);
+    }
+  }
+  return resHead;
 }
 
 /** Adapts one Buffer into a body stream (for a local respond). */
@@ -1929,32 +2380,10 @@ async function writeResponse(
     head: {status: number; headers: Record<string, string>},
     body: AsyncIterable<Buffer>, respSeq: Traversal[], host: string,
     rawHeaders?: http.IncomingHttpHeaders): Promise<void> {
-  const resHead: ResponseHead =
-      {host, status: head.status, headers: {...head.headers}};
-  for (const t of respSeq) {
-    const fn = t.hop.handler?.onResponse;
-    if (!fn) {
-      continue;
-    }
-    try {
-      const r = await callHook(fn.call(t.hop.handler, resHead, t.ctx));
-      if (r?.status != null) {
-        resHead.status = Number(r.status);
-      }
-      if (r?.headers) {
-        Object.assign(resHead.headers, r.headers as Record<string, string>);
-      }
-    } catch (e) {
-      const msg = (e as Error)?.message ?? e;
-      console.error(`warning: onResponse hook failed for ${host}: ${msg}`);
-    }
-  }
+  const resHead = await runOnResponse(respSeq, head, host);
   // set-cookie may be multi-valued: pull the raw array through so each cookie
   // is emitted as its own header line.
-  const outHeaders: Record<string, string | string[]> = {...resHead.headers};
-  if (rawHeaders && Array.isArray(rawHeaders['set-cookie'])) {
-    outHeaders['set-cookie'] = rawHeaders['set-cookie'];
-  }
+  const outHeaders = withSetCookieLines(resHead.headers, rawHeaders);
   let status = Number(resHead.status);
   if (!Number.isInteger(status) || status < 200 || status > 599) {
     status = 502;
@@ -2094,6 +2523,7 @@ export async function start(cfg: EngineConfig): Promise<{stop: () => void}> {
   const connectAddress = cfg.connect ?? systemConnect;
   const connectTimeoutMs = cfg.connectTimeoutMs ?? CONNECT_ATTEMPT_MS;
   const helloTimeoutMs = cfg.helloTimeoutMs ?? HELLO_WAIT_MS;
+  const upgradeStallMs = cfg.upgradeStallMs ?? UPGRADE_STALL_MS;
 
   // checkTarget checks host and returns what to connect to: in direct mode
   // every address the name resolves to, through an upstream the one host
@@ -2274,6 +2704,7 @@ export async function start(cfg: EngineConfig): Promise<{stop: () => void}> {
         port,
         scheme: 'https',
         dial: dialAs('originate'),
+        stallMs: upgradeStallMs,
       });
       return;
     }
@@ -2487,6 +2918,7 @@ export async function start(cfg: EngineConfig): Promise<{stop: () => void}> {
       port,
       scheme: 'http',
       dial: dialAs(inspect ? 'originate' : 'forward'),
+      stallMs: upgradeStallMs,
     });
   }
 

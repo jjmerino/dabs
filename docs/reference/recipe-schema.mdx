@@ -112,10 +112,15 @@ egress:
   plaintext window (optionally scoped to `domains:`) that a `tls: originate`
   closes; module hooks inside it inspect decrypted HTTP through four streaming
   verbs (`onRequest`, `onRequestChunk`, `onResponse`, `onResponseChunk`). Bodies
-  stream through chunk by chunk — the engine never buffers. Non-HTTP traffic
-  inside a terminate window (h2, WebSocket over TLS, any raw protocol) is
-  re-originated untouched, so terminating a domain never costs the box its other
-  protocols to it. Module paths resolve like sources: relative to the recipe's
+  stream through chunk by chunk — the engine never buffers. A WebSocket
+  handshake is an HTTP/1.1 request: `onRequest` sees it (and may add a header or
+  deny it) and `onResponse` sees the origin's answer. Only a `GET` with no body
+  is taken as a handshake; any other request that carries Upgrade headers is
+  a normal request, and its body passes the chunk verbs. After a `101 Switching
+  Protocols` the frames pass both ways untouched, with no chunk verb, until
+  either side closes. Non-HTTP traffic inside a terminate window (h2, any raw
+  protocol) is re-originated untouched, so terminating a domain never costs the
+  box its other protocols to it. Module paths resolve like sources: relative to the recipe's
   own `dabs.yaml`.
 - **Connection — a `module` OUTSIDE any `tls` window** (protocol-agnostic). Such
   a hop sees no content; it acts on the connection through a fifth verb,

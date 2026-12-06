@@ -86,7 +86,14 @@ in. A recipe cannot set it.
 
 An `http_proxy` chain hands the box's traffic to code you write. `tls: terminate`
 opens the encrypted stream, a `module:` hook sees — and may rewrite — every
-chunk, and `tls: originate` re-encrypts it to the real destination.
+chunk, and `tls: originate` re-encrypts it to the real destination. A WebSocket
+is the exception: the hook sees its handshake request and the origin's answer,
+but not the frames that follow a `101 Switching Protocols`.
+A WebSocket with no traffic stays open for as long as both ends keep it. If
+the destination stops reading while the box still has bytes for it, dabs holds
+the box back, and after 60 seconds of waiting it closes the connection on both
+sides and records it in the connection ledger (`DABS_CONNECT_LOG`) as closed by
+`stall`.
 
 ```yaml
 recipes:
